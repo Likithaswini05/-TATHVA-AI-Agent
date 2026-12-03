@@ -37,6 +37,9 @@ OTP_MAX_PER_HOUR = 5
 OTP_MAX_RESENDS = 2
 PIN_MAX_ATTEMPTS = 5
 LOCKOUT_SECONDS = 900
+DEMO_CODE_MAX_ATTEMPTS = 5
+DEMO_CODE_MAX_FAILURES_PER_HOUR = 10
+DEMO_CODE_LOCKOUT_SECONDS = 900
 DEFAULT_CUSTOMER_SESSION_TTL_MINUTES = 480
 
 _PLACEHOLDER_MARKERS = ("your_", "placeholder", "example", "changeme", "paste_")
@@ -82,6 +85,34 @@ def is_dev_auth_mode_enabled(override=None) -> bool:
     return os.getenv("TATHVA_DEV_AUTH_MODE", "").strip().lower() in ("1", "true", "yes")
 
 
+def _get_streamlit_secret(key: str):
+    """Safely read a key from Streamlit `st.secrets` when available; return None otherwise."""
+    try:
+        import streamlit as st
+
+        secrets_obj = getattr(st, "secrets", None)
+        if secrets_obj is None:
+            return None
+        if key in secrets_obj:
+            return secrets_obj[key]
+    except Exception:
+        return None
+    return None
+
+
+def _get_msg91_setting(key: str, default: str = "") -> tuple[str, str]:
+    """Read an MSG91 setting from `st.secrets` first, falling back to environment / `.env`.
+    Returns (value_str, source) where source is 'st.secrets', 'env', or 'none'.
+    """
+    st_val = _get_streamlit_secret(key)
+    if st_val is not None and str(st_val).strip() != "":
+        return str(st_val).strip(), "st.secrets"
+    env_val = os.getenv(key, "")
+    if env_val is not None and str(env_val).strip() != "":
+        return str(env_val).strip(), "env"
+    return str(default).strip(), "none"
+
+
 def _is_real_credential(val: str, min_len: int = 8) -> bool:
     s = str(val or "").strip()
     if len(s) < min_len:
@@ -91,21 +122,175 @@ def _is_real_credential(val: str, min_len: int = 8) -> bool:
 
 
 def _get_msg91_credentials() -> tuple[str, str, int]:
-    auth_key = os.getenv("MSG91_AUTH_KEY", "").strip()
-    template_id = os.getenv("MSG91_OTP_TEMPLATE_ID", "").strip()
+    auth_key, _ = _get_msg91_setting("MSG91_AUTH_KEY", "")
+    template_id, _ = _get_msg91_setting("MSG91_OTP_TEMPLATE_ID", "")
+    expiry_raw, _ = _get_msg91_setting("MSG91_OTP_EXPIRY_MINUTES", str(OTP_EXPIRY_SECONDS // 60))
     try:
-        expiry_mins = max(1, min(15, int(os.getenv("MSG91_OTP_EXPIRY_MINUTES", str(OTP_EXPIRY_SECONDS // 60)))))
+        expiry_mins = max(1, min(15, int(expiry_raw)))
     except ValueError:
         expiry_mins = OTP_EXPIRY_SECONDS // 60
     return auth_key, template_id, expiry_mins
 
 
+def get_msg91_config_diagnostics() -> dict:
+    """Return non-secret validation details for MSG91 credentials across st.secrets and .env."""
+    auth_key, key_src = _get_msg91_setting("MSG91_AUTH_KEY", "")
+    template_id, tpl_src = _get_msg91_setting("MSG91_OTP_TEMPLATE_ID", "")
+    key_ok = _is_real_credential(auth_key, min_len=12)
+    tpl_ok = _is_real_credential(template_id, min_len=6)
+
+    issues = []
+    if not auth_key:
+        issues.append("MSG91_AUTH_KEY is missing")
+    elif not key_ok:
+        issues.append("MSG91_AUTH_KEY is invalid or uses a placeholder value")
+    if not template_id:
+        issues.append("MSG91_OTP_TEMPLATE_ID is missing")
+    elif not tpl_ok:
+        issues.append("MSG91_OTP_TEMPLATE_ID is invalid or uses a placeholder value")
+
+    return {
+        "configured": key_ok and tpl_ok,
+        "auth_key_configured": key_ok,
+        "template_id_configured": tpl_ok,
+        "source": key_src if key_src != "none" else tpl_src,
+        "issue": "; ".join(issues),
+    }
+
+
 def is_msg91_configured() -> bool:
-    auth_key, template_id, _ = _get_msg91_credentials()
-    return _is_real_credential(auth_key, min_len=12) and _is_real_credential(template_id, min_len=6)
+    return bool(get_msg91_config_diagnostics()["configured"])
 
 
-def get_otp_provider_status(dev_mode_override=None) -> dict:
+def _get_demo_access_code() -> str:
+    code, _ = _get_msg91_setting("TATHVA_DEMO_ACCESS_CODE", "")
+    return code
+
+
+def is_demo_otp_mode_enabled(override=None) -> bool:
+    """Return True only when demo OTP mode is explicitly enabled AND gated by a real mentor access code."""
+    if override is not None:
+        flag = bool(override)
+    else:
+        raw, _ = _get_msg91_setting("TATHVA_DEMO_OTP_MODE", "")
+        flag = raw.strip().lower() in ("1", "true", "yes")
+    if not flag:
+        return False
+    return _is_real_credential(_get_demo_access_code(), min_len=6)
+
+
+def _prune_recent_iso_timestamps(raw_list, now: datetime, window_seconds: int = 3600) -> list[datetime]:
+    cutoff = now - timedelta(seconds=window_seconds)
+    recent = []
+    for ts in raw_list or []:
+        try:
+            dt = datetime.fromisoformat(str(ts))
+            if dt >= cutoff:
+                recent.append(dt)
+        except ValueError:
+            pass
+    return recent
+
+
+def _is_valid_demo_unlock_token(guard: dict, candidate: str, now: datetime) -> bool:
+    if not isinstance(guard, dict) or not candidate:
+        return False
+    stored_hash = str(guard.get("unlock_token_hash") or "")
+    exp_raw = str(guard.get("unlock_expires_at") or "")
+    if not stored_hash or not exp_raw:
+        return False
+    try:
+        exp_dt = datetime.fromisoformat(exp_raw)
+    except ValueError:
+        return False
+    if now > exp_dt:
+        return False
+    cand_hash = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(cand_hash, stored_hash)
+
+
+def revoke_demo_mentor_unlock() -> None:
+    """Invalidate any active server-side mentor demo unlock token."""
+    store = _load_auth_store()
+    guard = store.get("mentor_demo_guard")
+    if isinstance(guard, dict) and (guard.get("unlock_token_hash") or guard.get("unlock_expires_at")):
+        guard["unlock_token_hash"] = ""
+        guard["unlock_expires_at"] = ""
+        _save_auth_store(store)
+
+
+def verify_demo_mentor_code(access_code: str, *, now_override: datetime | None = None) -> dict:
+    """Verify the controlled mentor demonstration passcode in constant time with server-side rate limiting & lockout."""
+    if not is_demo_otp_mode_enabled():
+        return {"success": False, "error": "Demonstration mode access unavailable."}
+
+    now = now_override or datetime.now()
+    store = _load_auth_store()
+    guard = store.setdefault("mentor_demo_guard", {})
+
+    locked_until = guard.get("locked_until")
+    if locked_until:
+        try:
+            until_dt = datetime.fromisoformat(str(locked_until))
+            if now < until_dt:
+                return {
+                    "success": False,
+                    "locked": True,
+                    "error": "Demonstration unlock is temporarily locked due to repeated failed attempts. Please try again later.",
+                }
+        except ValueError:
+            pass
+        guard["locked_until"] = ""
+
+    recent_failures = _prune_recent_iso_timestamps(guard.get("recent_failures", []), now, window_seconds=3600)
+    if len(recent_failures) >= DEMO_CODE_MAX_FAILURES_PER_HOUR:
+        guard["locked_until"] = (now + timedelta(seconds=DEMO_CODE_LOCKOUT_SECONDS)).isoformat()
+        guard["failed_attempts"] = 0
+        guard["recent_failures"] = [dt.isoformat() for dt in recent_failures]
+        _save_auth_store(store)
+        log_audit_event("mentor_demo", "demo_gate", "mentor_code_rate_limited", "demo_gate", details="hourly_failure_limit", status="denied")
+        return {
+            "success": False,
+            "locked": True,
+            "error": "Demonstration unlock is temporarily locked due to repeated failed attempts. Please try again later.",
+        }
+
+    expected = _get_demo_access_code()
+    candidate = str(access_code or "").strip()
+    is_match = hmac.compare_digest(candidate, expected)
+    if not (candidate and is_match):
+        attempts = int(guard.get("failed_attempts", 0) or 0) + 1
+        recent_failures.append(now)
+        guard["recent_failures"] = [dt.isoformat() for dt in recent_failures]
+        guard["unlock_token_hash"] = ""
+        guard["unlock_expires_at"] = ""
+        if attempts >= DEMO_CODE_MAX_ATTEMPTS or len(recent_failures) >= DEMO_CODE_MAX_FAILURES_PER_HOUR:
+            guard["failed_attempts"] = 0
+            guard["locked_until"] = (now + timedelta(seconds=DEMO_CODE_LOCKOUT_SECONDS)).isoformat()
+            _save_auth_store(store)
+            log_audit_event("mentor_demo", "demo_gate", "mentor_code_lockout", "demo_gate", details="lockout_triggered", status="denied")
+            return {
+                "success": False,
+                "locked": True,
+                "error": "Demonstration unlock is temporarily locked due to repeated failed attempts. Please try again later.",
+            }
+        guard["failed_attempts"] = attempts
+        _save_auth_store(store)
+        log_audit_event("mentor_demo", "demo_gate", "mentor_code_failed", "demo_gate", details="invalid_attempt", status="denied")
+        return {"success": False, "error": "Invalid demonstration access code. Please try again."}
+
+    unlock_token = secrets.token_urlsafe(24)
+    guard["failed_attempts"] = 0
+    guard["recent_failures"] = []
+    guard["locked_until"] = ""
+    guard["unlock_token_hash"] = hashlib.sha256(unlock_token.encode("utf-8")).hexdigest()
+    guard["unlock_expires_at"] = (now + timedelta(seconds=DEMO_CODE_LOCKOUT_SECONDS)).isoformat()
+    guard["last_unlocked_at"] = now.isoformat()
+    _save_auth_store(store)
+    return {"success": True, "demo_unlock_token": unlock_token}
+
+
+def get_otp_provider_status(dev_mode_override=None, demo_mode_override=None) -> dict:
     """Inspect configured OTP delivery channels without fabricating external delivery."""
     from tools.whatsapp_tool import is_whatsapp_configured
 
@@ -114,6 +299,7 @@ def get_otp_provider_status(dev_mode_override=None) -> dict:
     webhook_url = os.getenv("TATHVA_OTP_WEBHOOK_URL", "").strip()
     webhook_ok = bool(webhook_url.startswith(("https://", "http://")))
     dev_ok = is_dev_auth_mode_enabled(dev_mode_override)
+    demo_ok = is_demo_otp_mode_enabled(demo_mode_override)
 
     if msg91_ok:
         channel = "msg91_sms"
@@ -131,6 +317,7 @@ def get_otp_provider_status(dev_mode_override=None) -> dict:
         "whatsapp_configured": wa_ok,
         "webhook_configured": webhook_ok,
         "dev_mode_enabled": dev_ok,
+        "demo_otp_enabled": demo_ok,
     }
 
 
@@ -322,6 +509,48 @@ def _prune_hourly_requests(rec: dict, now: datetime) -> list[datetime]:
     return recent
 
 
+def _check_otp_request_limits(rec: dict, now: datetime, *, is_resend: bool = False) -> tuple[list[datetime], str | None]:
+    """Validate lockout, cooldown, and hourly request cap before issuing or resending an OTP."""
+    lock_err = _check_lockout(rec, now)
+    if lock_err:
+        return [], lock_err
+
+    recent_reqs = _prune_hourly_requests(rec, now)
+    if recent_reqs:
+        elapsed = (now - max(recent_reqs)).total_seconds()
+        if elapsed < OTP_COOLDOWN_SECONDS:
+            wait_s = int(OTP_COOLDOWN_SECONDS - elapsed) + 1
+            verb = "resending" if is_resend else "requesting another"
+            return [], f"Please wait {wait_s}s before {verb} OTP."
+
+    if len(recent_reqs) >= OTP_MAX_PER_HOUR:
+        return [], "OTP rate limit reached (max 5 requests per hour). Please try later."
+
+    return recent_reqs, None
+
+
+def _save_local_otp_record(
+    store: dict,
+    rec: dict,
+    otp_provider: str,
+    otp_code: str,
+    now: datetime,
+    recent_reqs: list[datetime],
+    resend_count: int = 0,
+):
+    otp_salt = os.urandom(16).hex()
+    rec["otp_provider"] = otp_provider
+    rec["otp_hash"] = _hash_otp(otp_code, otp_salt)
+    rec["otp_salt"] = otp_salt
+    rec["otp_expires_at"] = (now + timedelta(seconds=OTP_EXPIRY_SECONDS)).isoformat()
+    rec["otp_attempts"] = 0
+    rec["otp_resend_count"] = resend_count
+    recent_reqs.append(now)
+    rec["otp_requests"] = [dt.isoformat() for dt in recent_reqs]
+    rec["updated_at"] = now.isoformat()
+    _save_auth_store(store)
+
+
 def request_customer_otp(phone: str, *, now_override: datetime | None = None, dev_mode_override=None) -> dict:
     """Issue a time-limited, rate-limited 6-digit OTP via MSG91 (or fallback provider / dev mode)."""
     cid = normalize_indian_mobile(phone)
@@ -330,15 +559,17 @@ def request_customer_otp(phone: str, *, now_override: datetime | None = None, de
 
     provider = get_otp_provider_status(dev_mode_override=dev_mode_override)
     if not provider["provider_configured"] and not provider["dev_mode_enabled"]:
-        log_audit_event(mask_mobile(cid), "customer", "otp_request_blocked", cid, details="no_otp_provider", status="denied")
+        diag = get_msg91_config_diagnostics()
+        detail = diag.get("issue") or "MSG91_AUTH_KEY and MSG91_OTP_TEMPLATE_ID are not configured"
+        log_audit_event(mask_mobile(cid), "customer", "otp_request_blocked", cid, details="msg91_unconfigured", status="denied")
         return {
             "success": False,
             "provider_configured": False,
             "dev_mode": False,
             "error": (
-                "SMS OTP provider is not configured (fail-closed). Configure MSG91_AUTH_KEY and "
-                "MSG91_OTP_TEMPLATE_ID in .env, sign in with your PIN, or enable Development Auth Mode "
-                "(TATHVA_DEV_AUTH_MODE=1) for local testing."
+                f"SMS OTP service is unavailable: {detail}. "
+                "Configure MSG91_AUTH_KEY and MSG91_OTP_TEMPLATE_ID in Streamlit Cloud Secrets (`st.secrets`) "
+                "or your local `.env` file, or sign in with your registered PIN."
             ),
         }
 
@@ -346,20 +577,9 @@ def request_customer_otp(phone: str, *, now_override: datetime | None = None, de
     store = _load_auth_store()
     rec = store["customers"].setdefault(cid, {})
 
-    lock_err = _check_lockout(rec, now)
-    if lock_err:
-        return {"success": False, "error": lock_err}
-
-    recent_reqs = _prune_hourly_requests(rec, now)
-    if recent_reqs:
-        last_dt = max(recent_reqs)
-        elapsed = (now - last_dt).total_seconds()
-        if elapsed < OTP_COOLDOWN_SECONDS:
-            wait_s = int(OTP_COOLDOWN_SECONDS - elapsed) + 1
-            return {"success": False, "error": f"Please wait {wait_s}s before requesting another OTP."}
-
-    if len(recent_reqs) >= OTP_MAX_PER_HOUR:
-        return {"success": False, "error": "OTP rate limit reached (max 5 requests per hour). Please try later."}
+    recent_reqs, limit_err = _check_otp_request_limits(rec, now, is_resend=False)
+    if limit_err:
+        return {"success": False, "error": limit_err}
 
     channel = provider["channel"]
     if channel == "msg91_sms":
@@ -392,8 +612,6 @@ def request_customer_otp(phone: str, *, now_override: datetime | None = None, de
 
     # Local OTP generation (for whatsapp_cloud, otp_webhook, or explicit development_only mode)
     otp_code = f"{secrets.randbelow(900000) + 100000}"
-    otp_salt = os.urandom(16).hex()
-    otp_hash = _hash_otp(otp_code, otp_salt)
 
     if provider["provider_configured"]:
         ok, msg = _deliver_otp(cid, otp_code, provider)
@@ -401,16 +619,15 @@ def request_customer_otp(phone: str, *, now_override: datetime | None = None, de
             log_audit_event(mask_mobile(cid), "customer", "otp_delivery_failed", cid, details=channel, status="error")
             return {"success": False, "provider_configured": True, "channel": channel, "error": msg}
 
-    rec["otp_provider"] = channel if provider["provider_configured"] else "development_only"
-    rec["otp_hash"] = otp_hash
-    rec["otp_salt"] = otp_salt
-    rec["otp_expires_at"] = (now + timedelta(seconds=OTP_EXPIRY_SECONDS)).isoformat()
-    rec["otp_attempts"] = 0
-    rec["otp_resend_count"] = 0
-    recent_reqs.append(now)
-    rec["otp_requests"] = [dt.isoformat() for dt in recent_reqs]
-    rec["updated_at"] = now.isoformat()
-    _save_auth_store(store)
+    _save_local_otp_record(
+        store,
+        rec,
+        channel if provider["provider_configured"] else "development_only",
+        otp_code,
+        now,
+        recent_reqs,
+        resend_count=0,
+    )
 
     if provider["provider_configured"]:
         log_audit_event(mask_mobile(cid), "customer", "otp_issued", cid, details=channel)
@@ -437,6 +654,79 @@ def request_customer_otp(phone: str, *, now_override: datetime | None = None, de
         "warning": "DEVELOPMENT-ONLY MODE ACTIVE: OTP shown locally because no external OTP provider is configured.",
         "message": f"[DEV MODE] OTP generated for {mask_mobile(cid)}.",
     }
+
+
+def _issue_demo_otp_internal(
+    phone: str,
+    mentor_code: str,
+    *,
+    now_override: datetime | None = None,
+    is_resend: bool = False,
+) -> dict:
+    now = now_override or datetime.now()
+    if not is_demo_otp_mode_enabled():
+        cid_raw = normalize_indian_mobile(phone)
+        log_audit_event(mask_mobile(cid_raw) if cid_raw else "unknown", "customer", "demo_otp_denied", cid_raw or "", details="demo_mode_disabled", status="denied")
+        return {"success": False, "demo_mode": False, "error": "Demonstration mode access unavailable."}
+
+    store = _load_auth_store()
+    guard = store.get("mentor_demo_guard", {})
+    cand = str(mentor_code or "").strip()
+    is_locked = bool(guard.get("locked_until") and _check_lockout(dict(guard), now) is not None)
+    token_ok = (not is_locked) and _is_valid_demo_unlock_token(guard, cand, now)
+    if not token_ok:
+        code_check = verify_demo_mentor_code(cand, now_override=now)
+        if not code_check.get("success"):
+            cid_raw = normalize_indian_mobile(phone)
+            log_audit_event(mask_mobile(cid_raw) if cid_raw else "unknown", "customer", "demo_otp_denied", cid_raw or "", details="mentor_code_rejected", status="denied")
+            return {"success": False, "demo_mode": False, "locked": bool(code_check.get("locked")), "error": code_check["error"]}
+        store = _load_auth_store()
+
+    cid = normalize_indian_mobile(phone)
+    if not cid:
+        return {"success": False, "demo_mode": True, "error": "Enter a valid 10-digit Indian mobile number (with or without +91)."}
+    rec = store["customers"].setdefault(cid, {})
+
+    recent_reqs, limit_err = _check_otp_request_limits(rec, now, is_resend=is_resend)
+    if limit_err:
+        return {"success": False, "demo_mode": True, "error": limit_err}
+
+    resend_count = 0
+    if is_resend and rec.get("otp_expires_at"):
+        try:
+            exp_dt = datetime.fromisoformat(str(rec["otp_expires_at"]))
+        except ValueError:
+            exp_dt = now - timedelta(seconds=1)
+        if now <= exp_dt:
+            resends = int(rec.get("otp_resend_count", 0) or 0)
+            if resends >= OTP_MAX_RESENDS:
+                return {"success": False, "demo_mode": True, "error": f"Maximum OTP resend limit ({OTP_MAX_RESENDS}) reached. Request a new OTP after expiry."}
+            resend_count = resends + 1
+
+    otp_code = f"{secrets.randbelow(900000) + 100000}"
+    _save_local_otp_record(store, rec, "demo_otp", otp_code, now, recent_reqs, resend_count=resend_count)
+    audit_action = "demo_otp_resent" if is_resend and resend_count > 0 else "demo_otp_issued"
+    log_audit_event(mask_mobile(cid), "customer", audit_action, cid, details="controlled_mentor_demo_no_sms")
+    return {
+        "success": True,
+        "provider_configured": False,
+        "demo_mode": True,
+        "channel": "demo_otp",
+        "phone_e164": format_indian_e164(cid),
+        "demo_otp_preview": otp_code,
+        "expires_in_seconds": OTP_EXPIRY_SECONDS,
+        "message": f"[DEMO MODE] Free demo OTP generated locally for {mask_mobile(cid)} (no SMS sent).",
+    }
+
+
+def request_demo_customer_otp(phone: str, mentor_code: str, *, now_override: datetime | None = None) -> dict:
+    """Issue a local 6-digit demo OTP only when controlled mentor demo mode is enabled and unlocked."""
+    return _issue_demo_otp_internal(phone, mentor_code, now_override=now_override, is_resend=False)
+
+
+def resend_demo_customer_otp(phone: str, mentor_code: str, *, now_override: datetime | None = None) -> dict:
+    """Resend a local 6-digit demo OTP with cooldown, hourly limit, and max-resend enforcement."""
+    return _issue_demo_otp_internal(phone, mentor_code, now_override=now_override, is_resend=True)
 
 
 def resend_customer_otp(phone: str, *, now_override: datetime | None = None, dev_mode_override=None) -> dict:
@@ -519,6 +809,9 @@ def verify_customer_otp(phone: str, otp_code: str, *, now_override: datetime | N
 
     otp_provider = rec.get("otp_provider", "")
     is_msg91 = otp_provider == "msg91_sms"
+    is_demo = otp_provider == "demo_otp"
+    if is_demo and not is_demo_otp_mode_enabled():
+        return {"success": False, "error": "Demo OTP mode is disabled. Please sign in using standard authentication."}
     if not rec.get("otp_expires_at") or (not is_msg91 and not rec.get("otp_hash")):
         return {"success": False, "error": "No active OTP. Please request a new OTP."}
 
@@ -589,7 +882,7 @@ def verify_customer_otp(phone: str, otp_code: str, *, now_override: datetime | N
     rec["last_verified_at"] = now.isoformat()
     _save_auth_store(store)
 
-    auth_method = "msg91_sms_otp" if is_msg91 else "otp"
+    auth_method = "msg91_sms_otp" if is_msg91 else ("demo_otp" if is_demo else "otp")
     session = create_session(
         "customer",
         cid,
@@ -600,6 +893,7 @@ def verify_customer_otp(phone: str, otp_code: str, *, now_override: datetime | N
     log_audit_event(mask_mobile(cid), "customer", "customer_login_otp", cid, details=auth_method)
     return {
         "success": True,
+        "auth_method": auth_method,
         "session": session,
         "has_pin": bool(rec.get("pin_hash")),
         "message": "Mobile number verified successfully.",

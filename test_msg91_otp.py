@@ -174,6 +174,60 @@ class TestMSG91OTPIntegration(unittest.TestCase):
         self.assertFalse(blocked["success"])
         self.assertIn("locked", blocked["error"].lower())
 
+    def test_streamlit_secrets_priority_and_env_fallback_without_fake_otp(self):
+        # 1. With no st.secrets and no env vars -> fails closed with clear config error (no dev_otp_preview)
+        with patch("streamlit.secrets", {}):
+            self.assertFalse(cust_auth.is_msg91_configured())
+            self.assertFalse(cust_auth.is_dev_auth_mode_enabled())
+            unconf = cust_auth.request_customer_otp(self.phone_plus91)
+            self.assertFalse(unconf["success"])
+            self.assertNotIn("dev_otp_preview", unconf)
+            self.assertIn("MSG91_AUTH_KEY", unconf["error"])
+
+        # 2. Partial/invalid st.secrets (missing template id) -> fails closed, no fake OTP
+        with patch("streamlit.secrets", {"MSG91_AUTH_KEY": self.secret_key}):
+            self.assertFalse(cust_auth.is_msg91_configured())
+            part = cust_auth.request_customer_otp(self.phone_plus91)
+            self.assertFalse(part["success"])
+            self.assertNotIn("dev_otp_preview", part)
+            self.assertIn("MSG91_OTP_TEMPLATE_ID", part["error"])
+
+        # 3. Full st.secrets (including int MSG91_OTP_EXPIRY_MINUTES from TOML) -> works & overrides .env
+        fake_st_secrets = {
+            "MSG91_AUTH_KEY": self.secret_key,
+            "MSG91_OTP_TEMPLATE_ID": self.template_id,
+            "MSG91_OTP_EXPIRY_MINUTES": 7,
+        }
+        os.environ["MSG91_AUTH_KEY"] = "env_fallback_key_123456"
+        os.environ["MSG91_OTP_TEMPLATE_ID"] = "env_tpl_123"
+        os.environ["MSG91_OTP_EXPIRY_MINUTES"] = "4"
+
+        t0 = datetime(2026, 12, 3, 13, 30, 0)
+        with patch("streamlit.secrets", fake_st_secrets):
+            self.assertTrue(cust_auth.is_msg91_configured())
+            self.assertEqual(cust_auth.get_msg91_config_diagnostics()["source"], "st.secrets")
+            with patch("tools.customer_auth.requests.post", return_value=_FakeHTTPResp(200, {"type": "success"})) as mock_post:
+                res_st = cust_auth.request_customer_otp(self.phone_plus91, now_override=t0)
+            self.assertTrue(res_st["success"])
+            self.assertNotIn("dev_otp_preview", res_st)
+            self.assertEqual(mock_post.call_args.kwargs["headers"]["authkey"], self.secret_key)
+            self.assertEqual(mock_post.call_args.kwargs["params"]["template_id"], self.template_id)
+            self.assertEqual(mock_post.call_args.kwargs["params"]["otp_expiry"], 7)
+
+        # 4. When st.secrets raises (missing secrets.toml), falls back cleanly to local env/.env
+        class _RaisingSecrets:
+            def __contains__(self, _):
+                raise FileNotFoundError("No secrets.toml")
+
+        with patch("streamlit.secrets", _RaisingSecrets()):
+            self.assertTrue(cust_auth.is_msg91_configured())
+            self.assertEqual(cust_auth.get_msg91_config_diagnostics()["source"], "env")
+            with patch("tools.customer_auth.requests.post", return_value=_FakeHTTPResp(200, {"type": "success"})) as mock_post_env:
+                res_env = cust_auth.request_customer_otp(self.phone_plus91, now_override=t0 + timedelta(seconds=45))
+            self.assertTrue(res_env["success"])
+            self.assertEqual(mock_post_env.call_args.kwargs["headers"]["authkey"], "env_fallback_key_123456")
+            self.assertEqual(mock_post_env.call_args.kwargs["params"]["otp_expiry"], 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

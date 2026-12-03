@@ -15,11 +15,35 @@ from tools.customer_auth import (
     logout_customer,
     mask_mobile,
     request_customer_otp,
+    request_demo_customer_otp,
     resend_customer_otp,
+    resend_demo_customer_otp,
+    revoke_demo_mentor_unlock,
     set_customer_pin,
     verify_customer_otp,
     verify_customer_session,
+    verify_demo_mentor_code,
 )
+
+_DEMO_SESSION_EXPLICIT_KEYS = (
+    "cust_dev_otp_preview",
+    "cust_demo_otp_preview",
+    "cust_demo_otp_phone",
+    "cust_demo_auth_phone",
+    "cust_demo_auth_code",
+    "cust_mentor_demo_unlocked",
+    "cust_mentor_demo_code",
+    "cust_mentor_demo_token",
+    "cust_mentor_demo_code_input",
+)
+
+
+def clear_demo_auth_session_state(session_state=None) -> None:
+    """Clear all mentor demo / OTP preview / unlock session keys without touching customer_auth_session."""
+    state = st.session_state if session_state is None else session_state
+    for key in list(state.keys()):
+        if key in _DEMO_SESSION_EXPLICIT_KEYS or str(key).startswith(("cust_mentor_demo_", "cust_demo_otp_")):
+            state.pop(key, None)
 from tools.customer_memory import (
     get_customer_memory,
     get_delivery_address,
@@ -847,8 +871,9 @@ def render_customer_storefront(
 
             if st.sidebar.button("🚪 Sign Out", key="cust_logout_btn", use_container_width=True):
                 logout_customer(cust_session)
+                revoke_demo_mentor_unlock()
                 st.session_state["customer_auth_session"] = None
-                st.session_state.pop("cust_dev_otp_preview", None)
+                clear_demo_auth_session_state()
                 st.rerun()
         else:
             customer_id = ""
@@ -913,11 +938,94 @@ def render_customer_storefront(
                     v_res = verify_customer_otp(target_ph, otp_code)
                     if v_res.get("success"):
                         st.session_state["customer_auth_session"] = v_res["session"]
-                        st.session_state.pop("cust_dev_otp_preview", None)
+                        clear_demo_auth_session_state()
                         st.success("Verified! Signing in...")
                         st.rerun()
                     else:
                         st.error(v_res.get("error", "OTP verification failed."))
+
+                if prov_info.get("demo_otp_enabled"):
+                    with st.expander("🎓 Mentor Demo OTP Mode", expanded=bool(st.session_state.get("cust_mentor_demo_unlocked"))):
+                        if not st.session_state.get("cust_mentor_demo_unlocked"):
+                            st.caption(
+                                "Controlled demonstration mode for mentors. "
+                                "Enter the mentor access code to test OTP login without sending real SMS."
+                            )
+                            mentor_code_input = st.text_input(
+                                "Mentor Access Code",
+                                type="password",
+                                key="cust_mentor_demo_code_input",
+                            ).strip()
+                            if st.button("Unlock Mentor Demo", key="cust_unlock_demo_btn", use_container_width=True):
+                                m_chk = verify_demo_mentor_code(mentor_code_input)
+                                if m_chk.get("success"):
+                                    st.session_state["cust_mentor_demo_unlocked"] = True
+                                    st.session_state["cust_mentor_demo_token"] = m_chk.get("demo_unlock_token", "")
+                                    st.session_state.pop("cust_mentor_demo_code_input", None)
+                                    st.session_state.pop("cust_mentor_demo_code", None)
+                                    st.rerun()
+                                else:
+                                    st.error(m_chk.get("error", "Invalid demonstration access code. Please try again."))
+                        else:
+                            st.warning("Mentor Demo OTP Mode active (local 6-digit OTP; no MSG91 SMS sent).")
+                            if st.button("Lock Mentor Demo", key="cust_lock_demo_btn", use_container_width=True):
+                                revoke_demo_mentor_unlock()
+                                clear_demo_auth_session_state()
+                                st.rerun()
+
+                            demo_phone = st.text_input(
+                                "Demo Mobile Number (+91 or 10 digits)",
+                                placeholder="+919876543210 or 9876543210",
+                                max_chars=14,
+                                key="cust_demo_auth_phone",
+                            ).strip()
+                            mentor_token = st.session_state.get("cust_mentor_demo_token", "")
+                            d_b1, d_b2 = st.columns(2)
+                            with d_b1:
+                                demo_send_clicked = st.button("Generate Demo OTP", key="cust_demo_send_btn", use_container_width=True)
+                            with d_b2:
+                                demo_resend_clicked = st.button("Resend Demo OTP", key="cust_demo_resend_btn", use_container_width=True)
+
+                            if demo_send_clicked:
+                                d_req = request_demo_customer_otp(demo_phone, mentor_token)
+                                if d_req.get("success"):
+                                    st.session_state["cust_demo_otp_phone"] = demo_phone
+                                    st.session_state["cust_demo_otp_preview"] = d_req.get("demo_otp_preview", "")
+                                    st.success(d_req.get("message", "Demo OTP generated."))
+                                else:
+                                    if d_req.get("demo_mode") is False:
+                                        clear_demo_auth_session_state()
+                                    else:
+                                        st.session_state.pop("cust_demo_otp_preview", None)
+                                    st.error(d_req.get("error", "Could not generate demo OTP."))
+
+                            if demo_resend_clicked:
+                                target_demo_resend = demo_phone or st.session_state.get("cust_demo_otp_phone", "")
+                                d_res = resend_demo_customer_otp(target_demo_resend, mentor_token)
+                                if d_res.get("success"):
+                                    st.session_state["cust_demo_otp_phone"] = target_demo_resend
+                                    st.session_state["cust_demo_otp_preview"] = d_res.get("demo_otp_preview", "")
+                                    st.success(d_res.get("message", "Demo OTP regenerated."))
+                                else:
+                                    if d_res.get("demo_mode") is False:
+                                        clear_demo_auth_session_state()
+                                    st.error(d_res.get("error", "Could not resend demo OTP."))
+
+                            if st.session_state.get("cust_demo_otp_preview"):
+                                st.info(f"[MENTOR DEMO OTP] Code: `{st.session_state['cust_demo_otp_preview']}`")
+
+                            demo_otp_code = st.text_input("Enter Demo 6-Digit OTP", max_chars=8, key="cust_demo_auth_code").strip()
+                            if st.button("Verify Demo OTP & Sign In", key="cust_demo_verify_btn", type="primary", use_container_width=True):
+                                target_demo_ph = demo_phone or st.session_state.get("cust_demo_otp_phone", "")
+                                dv_res = verify_customer_otp(target_demo_ph, demo_otp_code)
+                                if dv_res.get("success"):
+                                    st.session_state["customer_auth_session"] = dv_res["session"]
+                                    revoke_demo_mentor_unlock()
+                                    clear_demo_auth_session_state()
+                                    st.success("Demo OTP verified! Signing in...")
+                                    st.rerun()
+                                else:
+                                    st.error(dv_res.get("error", "Demo OTP verification failed."))
 
             with auth_tab_pin:
                 pin_phone = st.text_input(
@@ -931,6 +1039,8 @@ def render_customer_storefront(
                     p_res = authenticate_customer_pin(pin_phone, pin_val)
                     if p_res.get("success"):
                         st.session_state["customer_auth_session"] = p_res["session"]
+                        revoke_demo_mentor_unlock()
+                        clear_demo_auth_session_state()
                         st.success("Signed in!")
                         st.rerun()
                     else:
