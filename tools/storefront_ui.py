@@ -15,6 +15,7 @@ from tools.customer_auth import (
     logout_customer,
     mask_mobile,
     request_customer_otp,
+    resend_customer_otp,
     set_customer_pin,
     verify_customer_otp,
     verify_customer_session,
@@ -857,19 +858,27 @@ def render_customer_storefront(
 
             with auth_tab_otp:
                 otp_phone = st.text_input(
-                    "Mobile Number",
-                    placeholder="10-digit Indian mobile",
-                    max_chars=10,
+                    "Mobile Number (+91 or 10 digits)",
+                    placeholder="+919876543210 or 9876543210",
+                    max_chars=14,
                     key="cust_auth_otp_phone",
                 ).strip()
                 prov_info = get_otp_provider_status()
-                if not prov_info["provider_configured"]:
+                if prov_info.get("msg91_configured"):
+                    st.caption("SMS OTP active via MSG91 (+91 India).")
+                elif not prov_info["provider_configured"]:
                     if prov_info["dev_mode_enabled"]:
                         st.warning("DEV-ONLY AUTH MODE active (`TATHVA_DEV_AUTH_MODE=1`). Do not enable in production.")
                     else:
-                        st.info("No live OTP provider configured. Sign in with your PIN or configure WhatsApp/OTP provider.")
+                        st.info("No live OTP provider configured. Sign in with your PIN or configure MSG91 / OTP provider.")
 
-                if st.button("Send OTP", key="cust_send_otp_btn", use_container_width=True):
+                otp_b1, otp_b2 = st.columns(2)
+                with otp_b1:
+                    send_clicked = st.button("Send OTP", key="cust_send_otp_btn", use_container_width=True)
+                with otp_b2:
+                    resend_clicked = st.button("Resend OTP", key="cust_resend_otp_btn", use_container_width=True)
+
+                if send_clicked:
                     otp_req = request_customer_otp(otp_phone)
                     if otp_req.get("success"):
                         st.session_state["cust_otp_pending_phone"] = otp_phone
@@ -882,10 +891,23 @@ def render_customer_storefront(
                         st.session_state.pop("cust_dev_otp_preview", None)
                         st.error(otp_req.get("error", "Could not send OTP."))
 
+                if resend_clicked:
+                    target_resend = otp_phone or st.session_state.get("cust_otp_pending_phone", "")
+                    res_req = resend_customer_otp(target_resend)
+                    if res_req.get("success"):
+                        st.session_state["cust_otp_pending_phone"] = target_resend
+                        if res_req.get("dev_mode") and res_req.get("dev_otp_preview"):
+                            st.session_state["cust_dev_otp_preview"] = res_req["dev_otp_preview"]
+                        else:
+                            st.session_state.pop("cust_dev_otp_preview", None)
+                        st.success(res_req.get("message", "OTP resent."))
+                    else:
+                        st.error(res_req.get("error", "Could not resend OTP."))
+
                 if st.session_state.get("cust_dev_otp_preview") and prov_info.get("dev_mode_enabled"):
                     st.info(f"[DEV ONLY] OTP: `{st.session_state['cust_dev_otp_preview']}`")
 
-                otp_code = st.text_input("Enter 6-Digit OTP", max_chars=6, key="cust_auth_otp_code").strip()
+                otp_code = st.text_input("Enter 6-Digit OTP", max_chars=8, key="cust_auth_otp_code").strip()
                 if st.button("Verify OTP & Sign In", key="cust_verify_otp_btn", type="primary", use_container_width=True):
                     target_ph = otp_phone or st.session_state.get("cust_otp_pending_phone", "")
                     v_res = verify_customer_otp(target_ph, otp_code)
@@ -899,9 +921,9 @@ def render_customer_storefront(
 
             with auth_tab_pin:
                 pin_phone = st.text_input(
-                    "Mobile Number",
-                    placeholder="10-digit Indian mobile",
-                    max_chars=10,
+                    "Mobile Number (+91 or 10 digits)",
+                    placeholder="+919876543210 or 9876543210",
+                    max_chars=14,
                     key="cust_auth_pin_phone",
                 ).strip()
                 pin_val = st.text_input("Security PIN", type="password", max_chars=8, key="cust_auth_pin_val").strip()

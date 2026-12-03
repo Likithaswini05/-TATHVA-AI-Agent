@@ -19,7 +19,8 @@ Required/optional `.env` keys:
 - `TATHVA_ADMIN_USERNAME` & `TATHVA_ADMIN_PASSWORD`: Optional env-configured Admin login (or create salted PBKDF2 admin on first boot of `admin_app.py`).
 - `TATHVA_OWNER_USERNAME` & `TATHVA_OWNER_PASSWORD`: Optional env-configured Owner login (or create salted PBKDF2 owner on first boot of `owner_app.py`).
 - `TATHVA_ADMIN_SESSION_TTL_MINUTES` / `TATHVA_OWNER_SESSION_TTL_MINUTES` / `TATHVA_CUSTOMER_SESSION_TTL_MINUTES`: Optional session expiration overrides (defaults: 720, 480, 480 minutes).
-- `WHATSAPP_PHONE_NUMBER_ID` & `WHATSAPP_ACCESS_TOKEN` (and optional `WHATSAPP_API_VERSION`): Required for live Meta WhatsApp Cloud API messaging and WhatsApp OTP delivery.
+- `MSG91_AUTH_KEY` & `MSG91_OTP_TEMPLATE_ID` (and optional `MSG91_OTP_EXPIRY_MINUTES`, default `5`): Required for live Indian SMS OTP authentication via MSG91 SendOTP v5 (`POST /api/v5/otp`, `GET /api/v5/otp/verify`, `GET /api/v5/otp/retry`). See `.env.example` for template setup instructions.
+- `WHATSAPP_PHONE_NUMBER_ID` & `WHATSAPP_ACCESS_TOKEN` (and optional `WHATSAPP_API_VERSION`): Required for live Meta WhatsApp Cloud API messaging and WhatsApp OTP fallback.
 - `TATHVA_OTP_WEBHOOK_URL` & `TATHVA_OTP_WEBHOOK_TOKEN`: Optional custom SMS/OTP delivery webhook.
 - `TATHVA_DEV_AUTH_MODE`: Set to `1` **ONLY in local development** to preview customer OTPs locally when no SMS/WhatsApp provider is configured. Leave unset or `0` in production (fails closed).
 - `DATABASE_URL`: Optional PostgreSQL connection string for production (`postgresql://user:pass@host:5432/tathva`). Local deployments use SQLite (`data/tathva.db`) + JSON storage.

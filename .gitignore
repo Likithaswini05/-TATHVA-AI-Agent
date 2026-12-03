@@ -1,28 +1,45 @@
+# Virtual environments & Python caches
 .venv/
-.env
+venv/
+env/
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# SQLite & relational database files
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Logs, backups, temporary & lock files
+*.log
+*.zip
+*.bak
+*.tmp
+*.lock
 backup_pre_upgrade/
 backup_pre_style_studio/
 backup_pre_v3/
 backup_pre_v4/
 backup_pre_master/
-memory/wardrobe_images/
-memory/consultation_images/
-memory/tryon_temp/
-memory/customer_memory.json
-memory/admin_auth.json
-memory/owner_auth.json
-memory/enquiries.json
-memory/quotations.json
-memory/onboarding.json
-memory/audit_log.json
-memory/customer_auth.json
-memory/sessions.json
-memory/return_images/
-memory/backups/
-memory/TATHVA-AI-Agent/
-data/tathva.db
+
+# Nested git repositories
+**/.git/
+
+# Runtime memory, auth, sessions, images & backups
+memory/
+
+# Private runtime data, PII, orders, offers & seller media (keep data/products.json & data/demo_images/)
 data/orders.json
 data/cart.json
 data/wishlist.json
@@ -36,11 +53,9 @@ data/reviews.json
 data/stock_movements.json
 data/invoice_sequences.json
 data/business_settings.json
+data/offers.json
+data/products_backup_*.json
 data/TATHVA_Orders.csv
-.pytest_cache/
-*.tmp
-*.lock
-
-
-
-
+data/streamlit_app.py
+data/product_images/
+data/brand_assets/
