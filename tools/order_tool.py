@@ -1,13 +1,21 @@
-import json
-import os
 import re
 import uuid
 from datetime import datetime
 from pathlib import Path
 
+from tools.audit_tool import log_audit_event
 from tools.business_config import load_business_config
+from tools.db_store import sync_order_to_db, sync_orders_to_db
+from tools.file_utils import atomic_write_json, locked_read_json
 from tools.loyalty_tool import record_order_loyalty_events, revert_order_loyalty, validate_loyalty_redemption
-from tools.offers_tool import calculate_delivery_charge, record_redemption, revert_order_redemption, validate_and_price_order
+from tools.offers_tool import (
+    calculate_delivery_charge,
+    get_active_dealer_id,
+    record_redemption,
+    revert_order_redemption,
+    validate_and_price_order,
+)
+from tools.product_tool import load_products, save_products
 from tools.sheets_tool import send_order_to_sheet
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -15,21 +23,63 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 ORDER_FILE = BASE_DIR / "data" / "orders.json"
 PRODUCT_FILE = BASE_DIR / "data" / "products.json"
 
+ORDER_LIFECYCLE_STATUSES = [
+    "Ordered",
+    "Confirmed",
+    "Processing",
+    "Shipped",
+    "Delivered",
+    "Return Requested",
+    "Return Approved",
+    "Returned",
+    "Refund Initiated",
+    "Refunded",
+    "Exchange Completed",
+    "Cancelled",
+]
+
+_LEGACY_PRE_SHIP = {"ordered", "pending", "awaiting payment verification", "confirmed", "processing", "packed"}
+_SHIPPED_GROUP = {"shipped", "dispatched", "out for delivery"}
+_POST_DELIVERY_GROUP = {
+    "delivered",
+    "return requested",
+    "return approved",
+    "returned",
+    "refund initiated",
+    "refunded",
+    "exchange completed",
+}
+
+
+def validate_order_status_transition(prev_status: str, new_status: str) -> tuple[bool, str]:
+    """Enforce safe order lifecycle transitions while preserving legacy status compatibility."""
+    prev = str(prev_status or "").strip().lower()
+    nxt = str(new_status or "").strip().lower()
+    if not nxt or prev == nxt:
+        return True, ""
+    if prev == "cancelled":
+        return False, "Cancelled orders cannot transition to another status."
+    if nxt == "cancelled":
+        if prev in _POST_DELIVERY_GROUP:
+            return False, "Delivered or post-delivery orders cannot be cancelled; use Returns & Exchanges (RMA)."
+        return True, ""
+    if prev in _LEGACY_PRE_SHIP and nxt in (_POST_DELIVERY_GROUP - {"delivered"}):
+        return False, f"Cannot move order from '{prev_status}' to '{new_status}' before delivery."
+    if prev in ("refunded", "exchange completed") and nxt not in ("refunded", "exchange completed"):
+        return False, f"Completed RMA order ('{prev_status}') cannot transition back to '{new_status}'."
+    return True, ""
+
 
 def _load_orders():
-    if not ORDER_FILE.exists():
-        return []
-    with open(ORDER_FILE, "r", encoding="utf-8") as file:
-        data = json.load(file)
-        return data if isinstance(data, list) else []
+    return locked_read_json(ORDER_FILE, [])
 
 
 def _write_orders(orders):
-    ORDER_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = ORDER_FILE.with_suffix(".json.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as file:
-        json.dump(orders, file, indent=4, ensure_ascii=False)
-    os.replace(tmp_path, ORDER_FILE)
+    atomic_write_json(ORDER_FILE, orders, indent=4, ensure_ascii=False)
+    try:
+        sync_orders_to_db(orders)
+    except Exception:
+        pass
 
 
 def save_order(
@@ -92,13 +142,18 @@ def save_order(
             "error": "Enter a valid UPI Transaction / UTR Reference ID (6–40 characters) for manual payment verification."
         }
 
-    # Load product catalogue
-    with open(PRODUCT_FILE, "r", encoding="utf-8") as file:
-        products = json.load(file)
+    # Load product catalogue (respecting dealer isolation when configured)
+    biz_cfg = load_business_config()
+    eff_dealer = get_active_dealer_id(dealer_id or biz_cfg.get("dealer_id"))
+    all_products = load_products(include_drafts=True)
+    scoped_products = [
+        item for item in all_products
+        if get_active_dealer_id(item.get("dealer_id")) == eff_dealer
+    ]
 
     product = next(
         (
-            item for item in products
+            item for item in scoped_products
             if item["name"].lower() == product_name.strip().lower()
         ),
         None,
@@ -141,8 +196,6 @@ def save_order(
             }
 
     # Authoritative server-side coupon validation & total calculation (never trusts client values)
-    biz_cfg = load_business_config()
-    eff_dealer = dealer_id or biz_cfg.get("dealer_id")
     pricing = validate_and_price_order(
         product,
         quantity,
@@ -170,19 +223,30 @@ def save_order(
     del_charge = calculate_delivery_charge(net_after_all, biz_cfg)
     pre_tax_payable = round(max(0.0, net_after_all + del_charge), 2)
 
-    from tools.gst_billing_tool import calculate_gst_breakdown, make_invoice_number
+    from tools.gst_billing_tool import calculate_gst_breakdown, make_invoice_number, validate_gstin
 
     prod_hsn = str(product.get("hsn_code", "6204") or "6204").strip()
     prod_gst_rate = float(product.get("gst_rate", 5.0) or 5.0)
+    prod_tax_cls = str(product.get("tax_classification", "Taxable") or "Taxable").strip()
+    raw_gstin = str(biz_cfg.get("gstin", "") or "").strip()
+    gst_ok, clean_gstin = validate_gstin(raw_gstin)
+    is_gst_reg = bool(gst_ok and clean_gstin) or bool(biz_cfg.get("gst_registered") and clean_gstin)
     gst_info = calculate_gst_breakdown(
         pre_tax_payable,
         gst_rate=prod_gst_rate,
         customer_state=state.strip(),
         store_state=biz_cfg.get("store_state", "Telangana"),
         tax_mode=biz_cfg.get("gst_tax_mode", "inclusive"),
+        gst_registered=is_gst_reg,
+        tax_classification=prod_tax_cls,
+        store_state_code=biz_cfg.get("state_code", ""),
     )
     final_payable = gst_info["gross_total"]
-    invoice_number = make_invoice_number(biz_cfg.get("invoice_prefix", "TATHVA-INV"))
+    invoice_number = make_invoice_number(
+        biz_cfg.get("invoice_prefix", "TATHVA-INV"),
+        dealer_id=pricing["dealer_id"],
+        doc_type="invoice",
+    )
 
     if pm == "UPI":
         payment_status = "Pending Manual Verification"
@@ -229,6 +293,8 @@ def save_order(
         "total_price": final_payable,
         "invoice_number": invoice_number,
         "hsn_code": prod_hsn,
+        "tax_classification": prod_tax_cls,
+        "gst_registered_at_sale": is_gst_reg,
         "gst_rate": gst_info["gst_rate"],
         "gst_tax_mode": gst_info["tax_mode"],
         "taxable_value": gst_info["taxable_value"],
@@ -256,16 +322,33 @@ def save_order(
         order["gift_options"] = gift_options
 
     orders.append(order)
+
+    # Deduct inventory safely and sync products + orders + SQLite
+    prev_stock = int(product.get("stock", 0) or 0)
+    product["stock"] = prev_stock - quantity
+    save_products(all_products)
+
     _write_orders(orders)
+    sync_order_to_db(order)
 
     record_redemption(pricing, phone, order["order_id"], idempotency_key=clean_idem)
 
-    # Update product inventory safely
-    product["stock"] = int(product["stock"]) - quantity
-    tmp_prod = PRODUCT_FILE.with_suffix(".json.tmp")
-    with open(tmp_prod, "w", encoding="utf-8") as file:
-        json.dump(products, file, indent=4, ensure_ascii=False)
-    os.replace(tmp_prod, PRODUCT_FILE)
+    try:
+        from tools.inventory_tool import record_stock_movement
+
+        record_stock_movement(
+            product_id=product.get("id", ""),
+            product_name=product.get("name", ""),
+            delta=-quantity,
+            stock_before=prev_stock,
+            stock_after=product["stock"],
+            reason="order_sale",
+            reference_id=order["order_id"],
+            actor=phone,
+            dealer_id=pricing["dealer_id"],
+        )
+    except Exception:
+        pass
 
     sheet_result = send_order_to_sheet(order)
     sheets_ok = isinstance(sheet_result, dict) and sheet_result.get("success") is True
@@ -289,17 +372,21 @@ def save_order(
     }
 
 
-def get_customer_orders(customer_id):
-    """Return only orders belonging to the specified customer phone number."""
+def get_customer_orders(customer_id, dealer_id=None):
+    """Return only orders belonging to the specified customer phone number (and optional dealer)."""
     if not isinstance(customer_id, str) or not re.fullmatch(r"[6-9]\d{9}", customer_id.strip()):
         return []
     cid = customer_id.strip()
     orders = _load_orders()
-    return [o for o in orders if str(o.get("phone", "")).strip() == cid]
+    matched = [o for o in orders if str(o.get("phone", "")).strip() == cid]
+    if dealer_id:
+        target_did = get_active_dealer_id(dealer_id)
+        matched = [o for o in matched if get_active_dealer_id(o.get("dealer_id")) == target_did]
+    return matched
 
 
-def get_order_status(customer_id, order_id=""):
-    orders = get_customer_orders(customer_id)
+def get_order_status(customer_id, order_id="", dealer_id=None):
+    orders = get_customer_orders(customer_id, dealer_id=dealer_id)
     if not orders:
         return {"success": True, "orders": [], "message": "No orders found for your mobile number."}
 
@@ -311,6 +398,104 @@ def get_order_status(customer_id, order_id=""):
         return {"success": True, "orders": matched}
 
     return {"success": True, "orders": list(reversed(orders))}
+
+
+def apply_order_cancellation(order, orders_list, *, actor="system", role="system", reason="Order cancelled"):
+    """Idempotently cancel an order, restore stock once, and revert coupon & loyalty once."""
+    if not isinstance(order, dict):
+        return {"success": False, "error": "Invalid order record."}
+
+    oid = str(order.get("order_id", "")).strip()
+    now = datetime.now().isoformat()
+
+    # 1. Restore stock idempotently (match by product_id first, fallback to product_name)
+    if not order.get("stock_restored"):
+        products = load_products(include_drafts=True)
+        oid_prod_id = str(order.get("product_id", "")).strip().lower()
+        oid_prod_name = str(order.get("product_name", "")).strip().lower()
+        order_did = get_active_dealer_id(order.get("dealer_id"))
+        qty = max(0, int(order.get("quantity", 0) or 0))
+        matched_prod = None
+        if oid_prod_id:
+            matched_prod = next(
+                (p for p in products if str(p.get("id", "")).strip().lower() == oid_prod_id and get_active_dealer_id(p.get("dealer_id")) == order_did),
+                None,
+            )
+        if not matched_prod and oid_prod_name:
+            matched_prod = next(
+                (p for p in products if str(p.get("name", "")).strip().lower() == oid_prod_name and get_active_dealer_id(p.get("dealer_id")) == order_did),
+                None,
+            )
+        if matched_prod and qty > 0:
+            before_stk = int(matched_prod.get("stock", 0) or 0)
+            after_stk = before_stk + qty
+            matched_prod["stock"] = after_stk
+            save_products(products)
+            order["stock_restored"] = True
+            order["stock_restored_at"] = now
+            try:
+                from tools.inventory_tool import record_stock_movement
+
+                record_stock_movement(
+                    product_id=matched_prod.get("id", ""),
+                    product_name=matched_prod.get("name", ""),
+                    delta=qty,
+                    stock_before=before_stk,
+                    stock_after=after_stk,
+                    reason="cancellation_restore",
+                    reference_id=oid,
+                    actor=actor,
+                    dealer_id=order_did,
+                )
+            except Exception:
+                pass
+        elif qty == 0:
+            order["stock_restored"] = True
+
+    # 2. Revert coupon redemption idempotently
+    if not order.get("coupon_reverted"):
+        try:
+            revert_order_redemption(oid)
+            order["coupon_reverted"] = True
+            order["coupon_reverted_at"] = now
+        except Exception as exc:
+            log_audit_event(actor, role, "coupon_reversal_error", oid, details=str(exc), status="error")
+
+    # 3. Revert loyalty points idempotently
+    if not order.get("loyalty_reverted"):
+        try:
+            revert_order_loyalty(order.get("phone", ""), oid, dealer_id=order.get("dealer_id"))
+            order["loyalty_reverted"] = True
+            order["loyalty_reverted_at"] = now
+        except Exception as exc:
+            log_audit_event(actor, role, "loyalty_reversal_error", oid, details=str(exc), status="error")
+
+    # 4. Persist cancelled order state & sync SQLite
+    order["status"] = "Cancelled"
+    if not order.get("cancelled_at"):
+        order["cancelled_at"] = now
+    if not order.get("credit_note_number") and order.get("invoice_number"):
+        try:
+            from tools.gst_billing_tool import make_invoice_number
+
+            biz_cfg = load_business_config()
+            order["credit_note_number"] = make_invoice_number(
+                biz_cfg.get("invoice_prefix", "TATHVA-INV"),
+                dealer_id=order.get("dealer_id", "tathva_default"),
+                doc_type="credit_note",
+            )
+            order["credit_note_date"] = now
+        except Exception:
+            pass
+    order["cancelled_by"] = actor
+    hist = order.setdefault("tracking_history", [])
+    if not hist or hist[-1].get("stage") != "Cancelled":
+        hist.append({"stage": "Cancelled", "timestamp": now, "note": reason or f"Cancelled by {actor}"})
+
+    _write_orders(orders_list)
+    sync_order_to_db(order)
+    log_audit_event(actor, role, "cancel_order", oid, details=reason)
+    return {"success": True, "order": order}
 
 
 def cancel_customer_order(customer_id, order_id, customer_confirmed=False):
@@ -336,26 +521,8 @@ def cancel_customer_order(customer_id, order_id, customer_confirmed=False):
         return {"success": False, "message": "This order is already cancelled."}
 
     dispatch = str(order.get("dispatch_status", "")).lower()
-    if dispatch in ("dispatched", "out for delivery", "delivered"):
-        return {"success": False, "message": f"Order cannot be cancelled because it is already {order.get('dispatch_status')}."}
+    if dispatch in ("dispatched", "out for delivery", "delivered") or str(order.get("status", "")).lower() in ("shipped", "delivered"):
+        return {"success": False, "message": f"Order cannot be cancelled because it is already {order.get('dispatch_status') or order.get('status')}."}
 
-    order["status"] = "Cancelled"
-    order["cancelled_at"] = datetime.now().isoformat()
-    _write_orders(orders)
-    revert_order_redemption(order["order_id"])
-    revert_order_loyalty(cid, order["order_id"], dealer_id=order.get("dealer_id"))
-
-    # Restore stock for cancelled item
-    if PRODUCT_FILE.exists():
-        with open(PRODUCT_FILE, "r", encoding="utf-8") as f:
-            products = json.load(f)
-        for p in products:
-            if p.get("name", "").lower() == str(order.get("product_name", "")).lower():
-                p["stock"] = int(p.get("stock", 0) or 0) + int(order.get("quantity", 0) or 0)
-                break
-        tmp_prod = PRODUCT_FILE.with_suffix(".json.tmp")
-        with open(tmp_prod, "w", encoding="utf-8") as f:
-            json.dump(products, f, indent=4, ensure_ascii=False)
-        os.replace(tmp_prod, PRODUCT_FILE)
-
+    apply_order_cancellation(order, orders, actor=cid, role="customer", reason="Customer cancelled prior to dispatch")
     return {"success": True, "message": f"Order {order['order_id']} has been cancelled.", "order": order}

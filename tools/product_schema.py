@@ -90,6 +90,7 @@ def normalize_product(raw_product):
     p = copy.deepcopy(raw_product or {})
 
     p.setdefault("id", "")
+    p.setdefault("dealer_id", "tathva_default")
     p.setdefault("name", "")
     p.setdefault("category", "Fashion")
     p.setdefault("price", 0)
@@ -100,6 +101,7 @@ def normalize_product(raw_product):
     p.setdefault("low_stock_threshold", 3)
     p.setdefault("hsn_code", "6204")
     p.setdefault("gst_rate", 5.0)
+    p.setdefault("tax_classification", "Taxable")
     p.setdefault("description", "")
 
     basic = p.setdefault("basic", {})

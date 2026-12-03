@@ -1,9 +1,8 @@
 import copy
-import json
-import os
 import uuid
 from pathlib import Path
 
+from tools.file_utils import atomic_write_json, locked_read_json
 from tools.style_studio_tool import validate_image_upload
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -13,9 +12,13 @@ BRAND_ASSET_DIR = BASE_DIR / "data" / "brand_assets"
 DEFAULT_BUSINESS_CONFIG = {
     "dealer_id": "tathva_default",
     "business_name": "TATHVA",
+    "legal_business_name": "",
+    "gst_registered": False,
     "gstin": "",
     "store_state": "Telangana",
+    "state_code": "36",
     "invoice_prefix": "TATHVA-INV",
+    "invoice_sequence": 0,
     "gst_tax_mode": "inclusive",
     "delivery_charge": 0.0,
     "free_delivery_threshold": 0.0,
@@ -62,18 +65,13 @@ DEFAULT_BUSINESS_CONFIG = {
 
 def load_business_config():
     cfg = copy.deepcopy(DEFAULT_BUSINESS_CONFIG)
-    if CONFIG_FILE.exists():
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                saved = json.load(f)
-            if isinstance(saved, dict):
-                for k, v in saved.items():
-                    if k in ("colours", "social_links") and isinstance(v, dict):
-                        cfg[k].update(v)
-                    else:
-                        cfg[k] = v
-        except (OSError, ValueError):
-            pass
+    saved = locked_read_json(CONFIG_FILE, {})
+    if isinstance(saved, dict):
+        for k, v in saved.items():
+            if k in ("colours", "social_links") and isinstance(v, dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
     return cfg
 
 
@@ -86,11 +84,7 @@ def save_business_config(new_config):
             else:
                 merged[k] = v
 
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG_FILE.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(merged, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, CONFIG_FILE)
+    atomic_write_json(CONFIG_FILE, merged, indent=4, ensure_ascii=False)
     return {"success": True, "message": "Boutique business settings saved.", "config": merged}
 
 

@@ -13,6 +13,7 @@ from tools.admin_tool import (
     admin_list_customers,
     admin_list_orders,
     admin_list_staff,
+    admin_reset_staff_password,
     admin_set_verification,
     admin_update_consultation_status,
     admin_update_order,
@@ -20,37 +21,50 @@ from tools.admin_tool import (
     admin_update_staff,
     admin_upload_product_image,
     authenticate_admin,
+    change_own_password,
+    get_role_permissions_matrix,
     has_admin_account,
     has_staff_permission,
     logout_admin,
     setup_initial_admin,
     verify_admin_session,
 )
+from tools.analytics_tool import (
+    compute_business_analytics,
+    export_analytics_csv,
+    export_analytics_excel_bytes,
+)
 from tools.audit_tool import get_audit_logs
 from tools.backup_tool import create_system_backup, list_backups, restore_backup
 from tools.business_config import load_business_config, save_business_config, save_business_logo
 from tools.db_store import get_database_backend_info, get_db_table_counts, migrate_json_to_db
 from tools.gst_billing_tool import (
+    TAX_CLASSIFICATIONS,
     admin_generate_gst_report,
     generate_order_invoice_pdf_bytes,
+    get_state_code,
     validate_gstin,
 )
 from tools.inventory_tool import (
     admin_acknowledge_alert,
+    admin_get_stock_movements,
+    admin_restock_product,
     admin_scan_and_record_alerts,
     admin_set_product_threshold,
     evaluate_inventory_alerts,
 )
 from tools.offers_admin_ui import render_offers_coupons_tab
 from tools.product_detail_ui import render_product_detail_page
+from tools.order_tool import ORDER_LIFECYCLE_STATUSES
 from tools.returns_tool import (
+    INSPECTION_STATUSES,
     REFUND_STATUSES,
     RETURN_STATUSES,
     admin_list_returns,
     admin_update_return_status,
 )
 from tools.reviews_tool import admin_list_reviews, admin_moderate_review
-from tools.trend_advisor_tool import admin_get_fashion_trend_report
+from tools.trend_advisor_tool import admin_get_fashion_trend_report, compute_demand_forecast
 from tools.whatsapp_tool import admin_get_whatsapp_overview, admin_send_whatsapp_message
 from tools.product_schema import STANDARD_IMAGE_VIEWS, get_product_completeness
 from tools.product_tool import load_products
@@ -204,6 +218,38 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                             st.session_state.pop("adm_last_alert_scan", None)
                             st.rerun()
 
+            if products and has_staff_permission(auth_session, "inventory"):
+                with st.expander("📦 Quick Restock & Stock Movement History"):
+                    rs1, rs2, rs3, rs4 = st.columns([2, 1, 2, 1])
+                    with rs1:
+                        rs_pid = st.selectbox(
+                            "Product to Restock",
+                            [p["id"] for p in products],
+                            format_func=lambda pid: next((f"{p['name']} (Stock: {p['stock']})" for p in products if p["id"] == pid), pid),
+                            key="adm_rs_pid",
+                        )
+                    with rs2:
+                        rs_qty = st.number_input("Add Units", min_value=1, value=5, step=1, key="adm_rs_qty")
+                    with rs3:
+                        rs_note = st.text_input("Restock Note", placeholder="e.g., Weaver batch #12", key="adm_rs_note")
+                    with rs4:
+                        st.write("")
+                        if st.button("➕ Restock", key="adm_rs_btn", type="primary", use_container_width=True):
+                            rs_res = admin_restock_product(auth_session, rs_pid, int(rs_qty), note=rs_note, dealer_id=cur_dealer)
+                            if show_result_fn(rs_res, "Product restocked!"):
+                                st.rerun()
+
+                    mv_res = admin_get_stock_movements(auth_session, limit=30, dealer_id=cur_dealer)
+                    if mv_res.get("success") and mv_res.get("movements"):
+                        st.table(mv_res["movements"][:15])
+                        st.download_button(
+                            "⬇️ Download Stock Movements (CSV)",
+                            data=mv_res["csv"],
+                            file_name="tathva_stock_movements.csv",
+                            mime="text/csv",
+                            key="adm_dl_stk_mv",
+                        )
+
         if products:
             summary_rows = [
                 {
@@ -334,6 +380,14 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                     e_sku = st.text_input("SKU", value=basic.get("sku", ""))
                 e_occ = st.text_input("Occasions (comma-separated)", value=", ".join(basic.get("occasion", [])))
                 e_season = st.text_input("Season", value=basic.get("season", ""))
+                tx1, tx2, tx3 = st.columns(3)
+                with tx1:
+                    e_hsn = st.text_input("HSN Code", value=str(prod.get("hsn_code", "6204")))
+                with tx2:
+                    e_gst_rate = st.number_input("GST Rate (%)", min_value=0.0, max_value=28.0, value=float(prod.get("gst_rate", 5.0) or 5.0), step=1.0)
+                with tx3:
+                    cur_tcls = prod.get("tax_classification", "Taxable")
+                    e_tax_cls = st.selectbox("Tax Classification", TAX_CLASSIFICATIONS, index=TAX_CLASSIFICATIONS.index(cur_tcls) if cur_tcls in TAX_CLASSIFICATIONS else 0)
                 e_status = st.selectbox("Status", ["Active", "Out of Stock", "Draft"], index=["Active", "Out of Stock", "Draft"].index(basic.get("status", "Active")) if basic.get("status") in ["Active", "Out of Stock", "Draft"] else 0)
                 e_desc = st.text_area("Detailed Description", value=prod.get("description", ""))
 
@@ -439,6 +493,9 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                     "sizes": [s.strip() for s in e_sizes.split(",") if s.strip()],
                     "price": e_price,
                     "stock": int(e_stock),
+                    "hsn_code": e_hsn.strip() or "6204",
+                    "gst_rate": float(e_gst_rate),
+                    "tax_classification": e_tax_cls,
                     "description": e_desc.strip(),
                     "package_contents": e_pkg.strip(),
                     "shipping_info": e_ship.strip(),
@@ -626,7 +683,7 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                         )
                         oc1, oc2, oc3 = st.columns(3)
                         with oc1:
-                            st_opts = ["Pending", "Confirmed", "Processing", "Awaiting Payment Verification", "Packed", "Dispatched", "Delivered", "Cancelled"]
+                            st_opts = list(dict.fromkeys(ORDER_LIFECYCLE_STATUSES + ["Pending", "Awaiting Payment Verification", "Packed", "Dispatched"]))
                             cur_st = o.get("status", "Confirmed")
                             new_st = st.selectbox("Order Status", st_opts, index=st_opts.index(cur_st) if cur_st in st_opts else 0, key=f"adm_ost_{oid}")
                         with oc2:
@@ -680,8 +737,12 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                             )
                             st.caption(
                                 f"Reason: {rm.get('reason')} | Requested Size/Notes: {rm.get('requested_size') or rm.get('exchange_notes') or '—'} | "
+                                f"Inspection: **{rm.get('inspection_status', 'Pending Inspection')}** | "
                                 f"Status: **{rm.get('status')}** | Refund: **{rm.get('refund_status')}** ({money_fn(rm.get('refund_amount', 0))})"
                             )
+                            ev_rel = rm.get("evidence_image_path", "")
+                            if ev_rel and (BASE_DIR / ev_rel).resolve().exists():
+                                st.image(str((BASE_DIR / ev_rel).resolve()), width=180, caption="Customer Return Evidence")
                             rc1, rc2, rc3 = st.columns(3)
                             with rc1:
                                 cur_rs = rm.get("status", "Requested")
@@ -691,7 +752,14 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                                 n_rf = st.selectbox("Refund Status", REFUND_STATUSES, index=REFUND_STATUSES.index(cur_rf) if cur_rf in REFUND_STATUSES else 0, key=f"adm_rmrf_{rmid}")
                             with rc3:
                                 n_ramt = st.number_input("Refund Amount (₹)", min_value=0.0, max_value=float(rm.get("order_total", 0) or 0), value=float(rm.get("refund_amount", 0) or 0), step=50.0, key=f"adm_rmamt_{rmid}")
+                            ic1, ic2 = st.columns(2)
+                            with ic1:
+                                cur_ins = rm.get("inspection_status", "Pending Inspection")
+                                n_ins = st.selectbox("Inspection Status", INSPECTION_STATUSES, index=INSPECTION_STATUSES.index(cur_ins) if cur_ins in INSPECTION_STATUSES else 0, key=f"adm_rmins_{rmid}")
+                            with ic2:
+                                n_ins_note = st.text_input("Inspection Notes", value=rm.get("inspection_notes", ""), key=f"adm_rminsn_{rmid}")
                             r_restock = st.checkbox("Restore returned item back to stock inventory (if unused/passed inspection)", value=bool(rm.get("restocked", False)), disabled=bool(rm.get("restocked", False)), key=f"adm_rmstk_{rmid}")
+                            r_rf_ok = st.checkbox("Explicitly approve manual refund record (no automated gateway payout)", value=rm.get("refund_status") in ("Refund Initiated", "Refund Completed"), key=f"adm_rmrfok_{rmid}")
                             r_note = st.text_input("Admin RMA Note", value=rm.get("admin_note", ""), key=f"adm_rmnote_{rmid}")
                             if st.button("💾 Update Return / Exchange", key=f"adm_rmbtn_{rmid}", type="primary"):
                                 rr = admin_update_return_status(
@@ -703,6 +771,9 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                                     admin_note=r_note,
                                     restore_stock=r_restock,
                                     dealer_id=ret_did,
+                                    inspection_status=n_ins,
+                                    inspection_notes=n_ins_note,
+                                    refund_approved=r_rf_ok if n_rf in ("Refund Initiated", "Refund Completed") else None,
                                 )
                                 if show_result_fn(rr, "RMA updated!"):
                                     st.rerun()
@@ -821,18 +892,101 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
     # TAB 9: CUSTOMERS, TREND ADVISOR & GST BILLING
     # ========================================================
     with tab_cust:
-        c_sub1, c_sub2, c_sub3 = st.tabs(
-            ["👥 Customers", "📈 AI Fashion Trend Advisor", "🧾 Billing, Invoices & GST Reports"]
+        c_sub1, c_sub2, c_sub3, c_sub4 = st.tabs(
+            ["👥 Customers", "📊 Business Analytics & Exports", "📈 AI Fashion Trend Advisor", "🧾 Billing, Invoices & GST Reports"]
         )
         with c_sub1:
             st.subheader("Customer Directory")
-            cust_rows = admin_list_customers(auth_session).get("customers", [])
-            if cust_rows:
-                st.table(cust_rows)
+            cust_res = admin_list_customers(auth_session)
+            if not cust_res.get("success"):
+                st.warning(cust_res.get("error", "Insufficient permissions."))
             else:
-                st.info("No customer profiles recorded yet.")
+                cust_rows = cust_res.get("customers", [])
+                if cust_rows:
+                    st.table(cust_rows)
+                else:
+                    st.info("No customer profiles recorded yet.")
 
         with c_sub2:
+            st.subheader("📊 Smart Business & Inventory Analytics (Actual Store Records)")
+            if not (has_staff_permission(auth_session, "analytics") or has_staff_permission(auth_session, "analytics_read")):
+                st.warning("Your staff role does not include Analytics permission.")
+            else:
+                import pandas as pd
+
+                af1, af2 = st.columns(2)
+                with af1:
+                    an_start = st.text_input("From Date (YYYY-MM-DD, optional)", key="adm_an_start")
+                with af2:
+                    an_end = st.text_input("To Date (YYYY-MM-DD, optional)", key="adm_an_end")
+                an_res = compute_business_analytics(
+                    auth_session,
+                    start_date=an_start.strip() or None,
+                    end_date=an_end.strip() or None,
+                    dealer_id=load_business_config().get("dealer_id"),
+                )
+                if an_res.get("success"):
+                    kp = an_res["kpis"]
+                    k1, k2, k3, k4, k5 = st.columns(5)
+                    k1.metric("Total Sales (Gross)", money_fn(kp["total_sales"]))
+                    k2.metric("Net Revenue", money_fn(kp["net_revenue"]))
+                    k3.metric("Total Discounts", money_fn(kp["total_discounts"]))
+                    k4.metric("Delivery Charges", money_fn(kp["delivery_charges"]))
+                    k5.metric("Avg Order Value", money_fn(kp["average_order_value"]))
+
+                    k6, k7, k8, k9 = st.columns(4)
+                    k6.metric("Total / Active Orders", f"{kp['total_orders']} / {kp['active_orders']}")
+                    k7.metric("Repeat Customers", kp["repeat_customers"])
+                    k8.metric("Low-Stock SKUs", kp["low_stock_skus"])
+                    k9.metric("Out-of-Stock SKUs", kp["out_of_stock_skus"])
+
+                    if an_res.get("daily_trend"):
+                        st.markdown("**Daily Net Revenue Trend**")
+                        df_trend = pd.DataFrame(an_res["daily_trend"]).set_index("date")
+                        st.line_chart(df_trend[["net_revenue"]])
+
+                    ch1, ch2 = st.columns(2)
+                    with ch1:
+                        if an_res.get("category_performance"):
+                            st.markdown("**Category Revenue Performance**")
+                            df_cat = pd.DataFrame(an_res["category_performance"]).set_index("category")
+                            st.bar_chart(df_cat[["revenue"]])
+                    with ch2:
+                        if an_res.get("top_selling_products"):
+                            st.markdown("**Top-Selling Products (Units Sold)**")
+                            df_top = pd.DataFrame(an_res["top_selling_products"]).set_index("product_name")
+                            st.bar_chart(df_top[["units_sold"]])
+
+                    if an_res.get("slow_moving_products"):
+                        st.markdown("**Slow-Moving Stock (0 Orders in Selected Period)**")
+                        st.table(an_res["slow_moving_products"])
+                    if an_res.get("top_customers"):
+                        st.markdown("**Customer Purchase Trends**")
+                        st.table(an_res["top_customers"])
+
+                    ex1, ex2 = st.columns(2)
+                    with ex1:
+                        st.download_button(
+                            "⬇️ Export Analytics Report (CSV)",
+                            data=export_analytics_csv(an_res),
+                            file_name="tathva_business_analytics.csv",
+                            mime="text/csv",
+                            key="adm_dl_an_csv",
+                            use_container_width=True,
+                        )
+                    with ex2:
+                        st.download_button(
+                            "📊 Export Multi-Sheet Excel (.xlsx)",
+                            data=export_analytics_excel_bytes(an_res),
+                            file_name="tathva_business_analytics.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key="adm_dl_an_xlsx",
+                            use_container_width=True,
+                        )
+                else:
+                    st.error(an_res.get("error", "Could not compute analytics."))
+
+        with c_sub3:
             st.subheader("📈 AI Fashion Trend Advisor (Grounded in Actual Sales & Wishlist Data)")
             if not has_staff_permission(auth_session, "analytics"):
                 st.warning("Your staff role does not include Analytics & Trend Advisor permission.")
@@ -858,10 +1012,14 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                     if sig.get("restock_opportunities"):
                         st.markdown("**High-Demand Low-Stock Gaps**")
                         st.table(sig["restock_opportunities"])
+                    fc = compute_demand_forecast(dealer_id=load_business_config().get("dealer_id"))
+                    if fc.get("sku_forecasts"):
+                        st.markdown("**SKU Demand Forecast & Stock Priority**")
+                        st.table(fc["sku_forecasts"])
                 else:
                     st.error(tr_res.get("error", "Unable to compute fashion trend report."))
 
-        with c_sub3:
+        with c_sub4:
             st.subheader("🧾 Billing, PDF Invoices & Validated GST Reports")
             if not has_staff_permission(auth_session, "gst_billing"):
                 st.warning("Your staff role does not include Billing & GST Report permission.")
@@ -902,6 +1060,12 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                     if gst_res.get("credit_notes"):
                         st.markdown("**Cancelled Orders / Tax Credit Notes**")
                         st.table(gst_res["credit_notes"])
+                    if gst_res.get("hsn_summary"):
+                        st.markdown("**HSN-Wise Tax Summary**")
+                        st.table(gst_res["hsn_summary"])
+                    if gst_res.get("monthly_summary"):
+                        st.markdown("**Monthly Sales & GST Summary**")
+                        st.table(gst_res["monthly_summary"])
 
                     st.download_button(
                         "⬇️ Download GSTR-1 Export (CSV)",
@@ -956,6 +1120,7 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
             bz1, bz2 = st.columns(2)
             with bz1:
                 b_name = st.text_input("Business Name", value=cfg.get("business_name", "TATHVA"))
+                b_legal_name = st.text_input("Legal Business Name (for Tax Invoices)", value=cfg.get("legal_business_name", ""))
                 b_sub = st.text_input("Sub-Tagline", value=cfg.get("sub_tagline", ""))
                 b_tag = st.text_input("Brand Positioning", value=cfg.get("brand_tagline", ""))
                 b_phone = st.text_input("Contact Phone", value=cfg.get("contact_phone", ""))
@@ -979,14 +1144,17 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                 b_del_fee = st.number_input("Standard Delivery Charge (₹)", min_value=0.0, value=float(cfg.get("delivery_charge", 0.0) or 0.0), step=25.0)
             with dc3:
                 b_free_thr = st.number_input("Free Delivery Threshold (₹, 0 = always free)", min_value=0.0, value=float(cfg.get("free_delivery_threshold", 0.0) or 0.0), step=500.0)
-            g1, g2, g3, g4 = st.columns(4)
+            g1, g2, g3, g4, g5 = st.columns(5)
             with g1:
+                b_gst_reg = st.checkbox("GST Registered Boutique", value=bool(cfg.get("gst_registered") or cfg.get("gstin")))
                 b_gstin = st.text_input("Seller GSTIN (15 chars, optional)", value=cfg.get("gstin", ""))
             with g2:
                 b_state = st.text_input("Store Origin State (GST)", value=cfg.get("store_state", "Telangana"))
             with g3:
-                b_inv_pre = st.text_input("Invoice Prefix", value=cfg.get("invoice_prefix", "TATHVA-INV"))
+                b_state_code = st.text_input("GST State Code (2 digits)", value=cfg.get("state_code", get_state_code(cfg.get("store_state", "Telangana"))))
             with g4:
+                b_inv_pre = st.text_input("Invoice Prefix", value=cfg.get("invoice_prefix", "TATHVA-INV"))
+            with g5:
                 tx_modes = ["inclusive", "exclusive"]
                 cur_tm = cfg.get("gst_tax_mode", "inclusive")
                 b_tax_mode = st.selectbox("Catalogue GST Mode", tx_modes, index=tx_modes.index(cur_tm) if cur_tm in tx_modes else 0)
@@ -1001,10 +1169,14 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
             gst_ok, gst_clean_or_err = validate_gstin(b_gstin)
             if not gst_ok:
                 st.error(gst_clean_or_err)
+            elif b_gst_reg and not gst_clean_or_err:
+                st.error("Enter a valid 15-character GSTIN when 'GST Registered Boutique' is enabled (or uncheck it if unregistered).")
             else:
                 s_res = save_business_config(
                     {
                         "business_name": b_name.strip() or "TATHVA",
+                        "legal_business_name": b_legal_name.strip(),
+                        "gst_registered": bool(b_gst_reg and gst_clean_or_err),
                         "sub_tagline": b_sub.strip(),
                         "brand_tagline": b_tag.strip(),
                         "contact_phone": b_phone.strip(),
@@ -1012,6 +1184,7 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                         "address": b_addr.strip(),
                         "gstin": gst_clean_or_err,
                         "store_state": b_state.strip() or "Telangana",
+                        "state_code": get_state_code(b_state, b_state_code) or b_state_code.strip(),
                         "invoice_prefix": b_inv_pre.strip() or "TATHVA-INV",
                         "gst_tax_mode": b_tax_mode,
                         "colours": {"royal_wine": c_wine.strip(), "vibrant_pink": c_pink.strip(), "antique_gold": c_gold.strip(), "peacock_teal": c_teal.strip()},
@@ -1075,18 +1248,21 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
             st.table([get_db_table_counts()])
 
             st.divider()
-            if st.button("📦 Create Full System Backup (.zip)", key="adm_mk_bak", type="primary"):
-                b_res = create_system_backup("admin")
-                show_result_fn(b_res, f"Created {b_res.get('filename')} ({b_res.get('file_count')} files)")
+            if not has_staff_permission(auth_session, "backups"):
+                st.warning("Your role does not have backup/restore permissions.")
+            else:
+                if st.button("📦 Create Full System Backup (.zip)", key="adm_mk_bak", type="primary"):
+                    b_res = create_system_backup("admin")
+                    show_result_fn(b_res, f"Created {b_res.get('filename')} ({b_res.get('file_count')} files)")
 
-            backups = list_backups()
-            if backups:
-                st.table(backups)
-                sel_bak = st.selectbox("Select Backup to Restore", [b["filename"] for b in backups], key="adm_rest_sel")
-                rest_ok = st.checkbox("I confirm overwriting current data/memory files with this backup.", key="adm_rest_ok")
-                if st.button("♻️ Restore Selected Backup", disabled=not rest_ok, key="adm_rest_btn"):
-                    r_res = restore_backup(sel_bak, confirmed=rest_ok)
-                    show_result_fn(r_res, "Backup restored.")
+                backups = list_backups()
+                if backups:
+                    st.table(backups)
+                    sel_bak = st.selectbox("Select Backup to Restore", [b["filename"] for b in backups], key="adm_rest_sel")
+                    rest_ok = st.checkbox("I confirm overwriting current data/memory files with this backup.", key="adm_rest_ok")
+                    if st.button("♻️ Restore Selected Backup", disabled=not rest_ok, key="adm_rest_btn"):
+                        r_res = restore_backup(sel_bak, confirmed=rest_ok)
+                        show_result_fn(r_res, "Backup restored.")
 
             st.divider()
             st.markdown("**Recent Security & Business Audit Logs**")
@@ -1098,8 +1274,28 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
 
         with sys_s2:
             st.subheader("👥 Boutique Staff Accounts & Role-Based Permissions")
+            with st.expander("🔑 Change My Password", expanded=False):
+                with st.form("adm_own_pw_form"):
+                    ow_cur = st.text_input("Current Password", type="password", key="adm_ow_cur")
+                    ow_new1 = st.text_input("New Password (min 8 chars)", type="password", key="adm_ow_n1")
+                    ow_new2 = st.text_input("Confirm New Password", type="password", key="adm_ow_n2")
+                    if st.form_submit_button("Update My Password", use_container_width=True):
+                        if ow_new1 != ow_new2:
+                            st.error("New passwords do not match.")
+                        else:
+                            pw_res = change_own_password(auth_session, ow_cur, ow_new1)
+                            if pw_res.get("success"):
+                                st.success(pw_res["message"])
+                                st.session_state["admin_auth_session"] = None
+                                st.rerun()
+                            else:
+                                st.error(pw_res.get("error", "Could not change password."))
+
+            with st.expander("🛡️ Role & Permission Matrix"):
+                st.table(get_role_permissions_matrix())
+
             if not has_staff_permission(auth_session, "staff_manage"):
-                st.warning("Only `super_admin` / primary Admin accounts can create or edit staff roles.")
+                st.warning("Only `super_admin` / `store_owner` / primary Admin accounts can create or edit staff roles.")
             else:
                 with st.form("adm_create_staff_form"):
                     sc1, sc2 = st.columns(2)
@@ -1128,4 +1324,9 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                             n_act = mc3.checkbox("Active", value=bool(ms.get("active", True)), key=f"adm_sa_{mu}")
                             if st.button("💾 Save Role / Access", key=f"adm_sbtn_{mu}", type="primary"):
                                 if show_result_fn(admin_update_staff(auth_session, mu, role=n_role, active=n_act), "Updated staff"):
+                                    st.rerun()
+                            rp1, rp2 = st.columns([2, 1])
+                            new_staff_pw = rp1.text_input("Reset Staff Password (min 8 chars)", type="password", key=f"adm_rpw_{mu}")
+                            if rp2.button("🔑 Reset Password", key=f"adm_rpw_btn_{mu}", use_container_width=True):
+                                if show_result_fn(admin_reset_staff_password(auth_session, mu, new_staff_pw), f"Password reset for {mu}"):
                                     st.rerun()

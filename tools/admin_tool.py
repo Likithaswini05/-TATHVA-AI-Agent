@@ -11,12 +11,25 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from tools.audit_tool import log_audit_event
+from tools.customer_memory import _write_memory, load_memory
+from tools.db_store import sync_order_to_db
+from tools.file_utils import atomic_write_json, locked_read_json
+from tools.order_tool import (
+    _load_orders,
+    _write_orders,
+    apply_order_cancellation,
+    validate_order_status_transition,
+)
 from tools.product_schema import STANDARD_IMAGE_VIEWS, normalize_product
 from tools.product_tool import load_products, save_products
+from tools.session_store import (
+    create_session,
+    revoke_session,
+    revoke_subject_sessions,
+    validate_session,
+)
 from tools.style_studio_tool import validate_image_upload
-from tools.order_tool import _load_orders, _write_orders
-from tools.customer_memory import load_memory, _write_memory
-from tools.audit_tool import log_audit_event
 
 load_dotenv()
 
@@ -25,35 +38,70 @@ ADMIN_AUTH_FILE = BASE_DIR / "memory" / "admin_auth.json"
 PRODUCT_IMG_DIR = BASE_DIR / "data" / "product_images"
 PRODUCT_FILE = BASE_DIR / "data" / "products.json"
 
-# Server-side registry of active admin/staff session tokens (never exposed in JSON/GitHub)
-_ACTIVE_ADMIN_SESSIONS = {}
+DEFAULT_ADMIN_SESSION_TTL_MINUTES = 720
 
 STAFF_ROLES = [
     "super_admin",
+    "store_owner",
+    "catalogue_manager",
+    "order_manager",
+    "dispatcher",
+    "payment_verifier",
+    "customer_support",
+    "read_only_staff",
+    # Backward-compatible legacy role identifiers
     "store_manager",
     "order_dispatcher",
     "finance_billing",
     "catalogue_editor",
 ]
 
+_ALL_PERMS = {
+    "catalogue", "catalogue_read",
+    "orders", "orders_read", "dispatch_update", "payment_verify",
+    "offers", "loyalty",
+    "inventory", "inventory_read",
+    "reviews", "consultations",
+    "returns", "returns_read",
+    "customers", "customers_read",
+    "gst_billing", "analytics", "analytics_read",
+    "settings", "staff_manage", "backups",
+}
+
 ROLE_PERMISSIONS = {
-    "super_admin": {
-        "catalogue", "orders", "offers", "loyalty", "inventory", "reviews",
-        "returns", "customers", "gst_billing", "analytics", "settings",
-        "staff_manage", "backups",
+    "super_admin": set(_ALL_PERMS),
+    "admin": set(_ALL_PERMS),
+    "store_owner": set(_ALL_PERMS),
+    "store_manager": set(_ALL_PERMS) - {"staff_manage", "backups"},
+    "catalogue_manager": {
+        "catalogue", "catalogue_read", "inventory", "inventory_read", "reviews", "offers",
     },
-    "admin": {
-        "catalogue", "orders", "offers", "loyalty", "inventory", "reviews",
-        "returns", "customers", "gst_billing", "analytics", "settings",
-        "staff_manage", "backups",
+    "catalogue_editor": {
+        "catalogue", "catalogue_read", "inventory", "inventory_read", "reviews",
     },
-    "store_manager": {
-        "catalogue", "orders", "offers", "loyalty", "inventory", "reviews",
-        "returns", "customers", "gst_billing", "analytics", "settings",
+    "order_manager": {
+        "orders", "orders_read", "dispatch_update", "payment_verify",
+        "returns", "returns_read", "inventory_read", "customers_read",
     },
-    "order_dispatcher": {"orders", "returns", "inventory"},
-    "finance_billing": {"orders", "gst_billing", "analytics", "offers"},
-    "catalogue_editor": {"catalogue", "inventory", "reviews"},
+    "dispatcher": {
+        "orders_read", "dispatch_update", "inventory_read", "returns_read",
+    },
+    "order_dispatcher": {
+        "orders", "orders_read", "dispatch_update",
+        "returns", "returns_read", "inventory", "inventory_read",
+    },
+    "payment_verifier": {
+        "orders_read", "payment_verify", "gst_billing", "analytics_read",
+    },
+    "finance_billing": {
+        "orders", "orders_read", "payment_verify", "gst_billing", "analytics", "analytics_read", "offers",
+    },
+    "customer_support": {
+        "orders_read", "returns", "returns_read", "customers_read", "reviews", "consultations", "loyalty",
+    },
+    "read_only_staff": {
+        "catalogue_read", "orders_read", "inventory_read", "returns_read", "customers_read", "analytics_read",
+    },
 }
 
 
@@ -64,22 +112,18 @@ def _hash_password(password, salt_hex=None):
 
 
 def _load_admin_records():
-    if not ADMIN_AUTH_FILE.exists():
-        return {}
-    try:
-        with open(ADMIN_AUTH_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return locked_read_json(ADMIN_AUTH_FILE, {})
 
 
 def _save_admin_records(records):
-    ADMIN_AUTH_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = ADMIN_AUTH_FILE.with_suffix(".json.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(records, f, indent=4)
-    os.replace(tmp_path, ADMIN_AUTH_FILE)
+    atomic_write_json(ADMIN_AUTH_FILE, records, indent=4, ensure_ascii=False)
+
+
+def _admin_session_ttl_minutes():
+    try:
+        return max(5, int(os.getenv("TATHVA_ADMIN_SESSION_TTL_MINUTES", DEFAULT_ADMIN_SESSION_TTL_MINUTES)))
+    except ValueError:
+        return DEFAULT_ADMIN_SESSION_TTL_MINUTES
 
 
 def has_admin_account():
@@ -132,17 +176,14 @@ def authenticate_admin(username, password):
     env_pass = os.getenv("TATHVA_ADMIN_PASSWORD", "").strip()
     if env_user and env_pass:
         if hmac.compare_digest(uname, env_user) and hmac.compare_digest(pwd, env_pass):
-            token = secrets.token_urlsafe(32)
-            session = {
-                "authenticated": True,
-                "username": uname,
-                "role": "admin",
-                "permissions": sorted(ROLE_PERMISSIONS["admin"]),
-                "token": token,
-                "login_at": datetime.now().isoformat(),
-                "expires_at": (datetime.now() + timedelta(hours=12)).isoformat(),
-            }
-            _ACTIVE_ADMIN_SESSIONS[token] = session
+            session = create_session(
+                "admin",
+                uname,
+                "admin",
+                ttl_minutes=_admin_session_ttl_minutes(),
+                metadata={"permissions": sorted(ROLE_PERMISSIONS["admin"])},
+            )
+            log_audit_event(uname, "admin", "admin_login", uname)
             return {"success": True, "session": session}
 
     # 2. Check PBKDF2 hash stored in memory/admin_auth.json (admins + staff accounts)
@@ -155,48 +196,36 @@ def authenticate_admin(username, password):
         if role_name in ROLE_PERMISSIONS:
             _, candidate_hash = _hash_password(pwd, rec.get("salt"))
             if hmac.compare_digest(candidate_hash, rec.get("password_hash", "")):
-                token = secrets.token_urlsafe(32)
-                session = {
-                    "authenticated": True,
-                    "username": uname,
-                    "role": role_name,
-                    "permissions": sorted(ROLE_PERMISSIONS[role_name]),
-                    "token": token,
-                    "login_at": datetime.now().isoformat(),
-                    "expires_at": (datetime.now() + timedelta(hours=12)).isoformat(),
-                }
-                _ACTIVE_ADMIN_SESSIONS[token] = session
+                session = create_session(
+                    "admin",
+                    uname,
+                    role_name,
+                    ttl_minutes=_admin_session_ttl_minutes(),
+                    metadata={"permissions": sorted(ROLE_PERMISSIONS[role_name])},
+                )
+                log_audit_event(uname, role_name, "admin_login", uname)
                 return {"success": True, "session": session}
 
+    log_audit_event(uname or "unknown", "admin", "admin_login_failed", uname or "", status="denied")
     return {"success": False, "error": "Invalid or inactive administrator/staff credentials."}
 
 
 def logout_admin(auth_session):
     if isinstance(auth_session, dict):
-        token = auth_session.get("token")
-        if token:
-            _ACTIVE_ADMIN_SESSIONS.pop(token, None)
+        revoke_session(auth_session)
+        if auth_session.get("username"):
+            log_audit_event(auth_session.get("username"), auth_session.get("role", "admin"), "admin_logout", auth_session.get("username"))
     return {"success": True, "message": "Signed out of Admin Dashboard."}
 
 
 def verify_admin_session(auth_session):
     if not isinstance(auth_session, dict):
         return False
-    if auth_session.get("role") not in ROLE_PERMISSIONS or auth_session.get("authenticated") is not True:
-        return False
-    token = auth_session.get("token")
-    reg = _ACTIVE_ADMIN_SESSIONS.get(token) if token else None
-    if not reg:
-        return False
-    exp_str = reg.get("expires_at")
-    if exp_str:
-        try:
-            if datetime.now() > datetime.fromisoformat(exp_str):
-                _ACTIVE_ADMIN_SESSIONS.pop(token, None)
-                return False
-        except ValueError:
-            pass
-    return True
+    return validate_session(
+        auth_session,
+        "admin",
+        allowed_roles=set(ROLE_PERMISSIONS.keys()),
+    )
 
 
 def has_staff_permission(auth_session, perm):
@@ -289,7 +318,7 @@ def admin_update_product(auth_session, product_id, updated_fields):
 
 
 def admin_delete_product(auth_session, product_id, confirmed=False):
-    denied = _require_admin(auth_session)
+    denied = _require_admin(auth_session, required_perm="catalogue")
     if denied:
         return denied
 
@@ -312,7 +341,7 @@ def admin_delete_product(auth_session, product_id, confirmed=False):
 
 
 def admin_upload_product_image(auth_session, product_id, file_bytes, filename, view_label="Front view"):
-    denied = _require_admin(auth_session)
+    denied = _require_admin(auth_session, required_perm="catalogue")
     if denied:
         return denied
 
@@ -353,7 +382,7 @@ def admin_upload_product_image(auth_session, product_id, file_bytes, filename, v
 
 
 def admin_delete_product_image(auth_session, product_id, image_id, confirmed=False):
-    denied = _require_admin(auth_session)
+    denied = _require_admin(auth_session, required_perm="catalogue")
     if denied:
         return denied
     if confirmed is not True:
@@ -389,7 +418,7 @@ def admin_set_verification(
     origin="",
     authenticity_note="",
 ):
-    denied = _require_admin(auth_session)
+    denied = _require_admin(auth_session, required_perm="catalogue")
     if denied:
         return denied
 
@@ -405,10 +434,9 @@ def admin_set_verification(
 
 
 def admin_list_orders(auth_session):
-    denied = _require_admin(auth_session)
-    if denied:
-        return denied
-    return {"success": True, "orders": list(reversed(_load_orders()))}
+    if has_staff_permission(auth_session, "orders") or has_staff_permission(auth_session, "orders_read"):
+        return {"success": True, "orders": list(reversed(_load_orders()))}
+    return _require_admin(auth_session, required_perm="orders_read")
 
 
 def admin_update_order(
@@ -422,16 +450,41 @@ def admin_update_order(
     tracking_awb=None,
     estimated_delivery=None,
 ):
-    denied = _require_admin(auth_session, required_perm="orders")
-    if denied:
-        return denied
+    if not verify_admin_session(auth_session):
+        return {"success": False, "error": "Unauthorized: Valid administrator login and role required."}
 
     orders = _load_orders()
     target = next((o for o in orders if o.get("order_id") == order_id), None)
     if not target:
         return {"success": False, "error": f"Order '{order_id}' not found."}
 
+    has_full_orders = has_staff_permission(auth_session, "orders")
+    has_dispatch = has_staff_permission(auth_session, "dispatch_update")
+    has_pay = has_staff_permission(auth_session, "payment_verify")
+
+    if not (has_full_orders or has_dispatch or has_pay):
+        return {"success": False, "error": f"Forbidden: Role '{auth_session.get('role')}' lacks order modification permission."}
+
+    if payment_status is not None and payment_status != target.get("payment_status"):
+        if not (has_full_orders or has_pay):
+            return {"success": False, "error": f"Forbidden: Role '{auth_session.get('role')}' lacks 'payment_verify' permission."}
+
+    if status is not None and status != target.get("status"):
+        if not has_full_orders:
+            # Dispatchers may advance order status to Shipped / Dispatched / Delivered only
+            if not (has_dispatch and str(status).lower() in ("shipped", "dispatched", "delivered", "packed", "processing")):
+                return {"success": False, "error": f"Forbidden: Role '{auth_session.get('role')}' cannot change order status to '{status}'."}
+
+    if any(x is not None for x in (dispatch_status, dispatch_note, courier_partner, tracking_awb, estimated_delivery)):
+        if not (has_full_orders or has_dispatch):
+            return {"success": False, "error": f"Forbidden: Role '{auth_session.get('role')}' lacks 'dispatch_update' permission."}
+
     prev_status = str(target.get("status", "")).lower()
+    if status:
+        ok_trans, trans_err = validate_order_status_transition(target.get("status", ""), status)
+        if not ok_trans:
+            return {"success": False, "error": trans_err}
+
     if status:
         target["status"] = status
     if payment_status:
@@ -449,38 +502,34 @@ def admin_update_order(
     if estimated_delivery is not None:
         target["estimated_delivery"] = estimated_delivery.strip()
 
-    target.setdefault("tracking_history", []).append(
-        {
-            "stage": target.get("dispatch_status") or target.get("status", "Updated"),
-            "timestamp": datetime.now().isoformat(),
-            "note": target.get("dispatch_note") or target.get("tracking_awb") or "Updated by store staff",
-        }
-    )
     target["updated_by"] = auth_session.get("username", "admin")
     target["updated_at"] = datetime.now().isoformat()
-    _write_orders(orders)
 
-    # Restore stock & revert coupon redemption if transitioning an active order into Cancelled
-    if status and str(status).lower() == "cancelled" and prev_status != "cancelled":
-        products = load_products(include_drafts=True)
-        for p in products:
-            if p.get("name", "").lower() == str(target.get("product_name", "")).lower():
-                p["stock"] = int(p.get("stock", 0) or 0) + int(target.get("quantity", 0) or 0)
-                save_products(products)
-                break
-        try:
-            from tools.offers_tool import revert_order_redemption
-            from tools.loyalty_tool import revert_order_loyalty
+    # Idempotently restore stock & revert coupon/loyalty if transitioning an active order into Cancelled
+    if status and str(status).lower() == "cancelled":
+        apply_order_cancellation(
+            target,
+            orders,
+            actor=auth_session.get("username", "admin"),
+            role=auth_session.get("role", "admin"),
+            reason=target.get("dispatch_note") or "Cancelled by store staff",
+        )
+    else:
+        target.setdefault("tracking_history", []).append(
+            {
+                "stage": target.get("dispatch_status") or target.get("status", "Updated"),
+                "timestamp": datetime.now().isoformat(),
+                "note": target.get("dispatch_note") or target.get("tracking_awb") or "Updated by store staff",
+            }
+        )
+        _write_orders(orders)
+        sync_order_to_db(target)
 
-            revert_order_redemption(order_id)
-            revert_order_loyalty(target.get("phone", ""), order_id, dealer_id=target.get("dealer_id"))
-        except Exception:
-            pass
     return {"success": True, "message": f"Updated order {order_id}.", "order": target}
 
 
 def admin_list_consultations(auth_session):
-    denied = _require_admin(auth_session)
+    denied = _require_admin(auth_session, required_perm="consultations")
     if denied:
         return denied
     mem = load_memory()
@@ -495,7 +544,7 @@ def admin_list_consultations(auth_session):
 
 
 def admin_update_consultation_status(auth_session, customer_id, request_id, new_status):
-    denied = _require_admin(auth_session)
+    denied = _require_admin(auth_session, required_perm="consultations")
     if denied:
         return denied
     mem = load_memory()
@@ -512,9 +561,8 @@ def admin_update_consultation_status(auth_session, customer_id, request_id, new_
 
 
 def admin_export_products_json(auth_session):
-    denied = _require_admin(auth_session)
-    if denied:
-        return denied
+    if not (has_staff_permission(auth_session, "catalogue") or has_staff_permission(auth_session, "catalogue_read")):
+        return _require_admin(auth_session, required_perm="catalogue_read")
 
     products = load_products(include_drafts=True)
     return {
@@ -525,7 +573,7 @@ def admin_export_products_json(auth_session):
 
 
 def admin_import_products_json(auth_session, raw_json_text):
-    denied = _require_admin(auth_session)
+    denied = _require_admin(auth_session, required_perm="catalogue")
     if denied:
         return denied
 
@@ -554,9 +602,8 @@ def admin_import_products_json(auth_session, raw_json_text):
 
 
 def admin_list_customers(auth_session):
-    denied = _require_admin(auth_session)
-    if denied:
-        return denied
+    if not (has_staff_permission(auth_session, "customers") or has_staff_permission(auth_session, "customers_read")):
+        return _require_admin(auth_session, required_perm="customers_read")
     mem = load_memory()
     orders = _load_orders()
     order_counts = {}
@@ -587,9 +634,8 @@ def admin_list_customers(auth_session):
 
 
 def admin_get_analytics(auth_session):
-    denied = _require_admin(auth_session)
-    if denied:
-        return denied
+    if not (has_staff_permission(auth_session, "analytics") or has_staff_permission(auth_session, "analytics_read")):
+        return _require_admin(auth_session, required_perm="analytics_read")
     products = load_products(include_drafts=True)
     orders = _load_orders()
     mem = load_memory()
@@ -679,7 +725,74 @@ def admin_update_staff(auth_session, username, role=None, active=None):
     rec["updated_at"] = datetime.now().isoformat()
     _save_admin_records(records)
     # Revoke live tokens for deactivated/re-roled user cleanly
-    for tok in [k for k, v in _ACTIVE_ADMIN_SESSIONS.items() if v.get("username") == uname]:
-        _ACTIVE_ADMIN_SESSIONS.pop(tok, None)
+    revoke_subject_sessions("admin", uname)
     log_audit_event(auth_session.get("username"), auth_session.get("role", "admin"), "update_staff", uname, details=f"role={rec['role']} active={rec['active']}")
     return {"success": True, "message": f"Updated staff '{uname}'."}
+
+
+def change_own_password(auth_session, current_password, new_password):
+    """Allow an authenticated admin or staff user to change their own password (revokes active sessions)."""
+    if not verify_admin_session(auth_session):
+        return {"success": False, "error": "Unauthorized: Valid login session required."}
+    uname = str(auth_session.get("username") or "").strip()
+    cur_pwd = current_password or ""
+    new_pwd = new_password or ""
+    if not isinstance(new_pwd, str) or len(new_pwd) < 8:
+        return {"success": False, "error": "New password must be at least 8 characters."}
+
+    env_user = os.getenv("TATHVA_ADMIN_USERNAME", "").strip()
+    if env_user and uname == env_user:
+        return {"success": False, "error": "Environment-configured admin password must be updated in `.env`."}
+
+    records = _load_admin_records()
+    rec = (records.get("admins") or {}).get(uname) or (records.get("staff") or {}).get(uname)
+    if not isinstance(rec, dict):
+        return {"success": False, "error": "Account record not found."}
+
+    _, cand = _hash_password(cur_pwd, rec.get("salt"))
+    if not hmac.compare_digest(cand, rec.get("password_hash", "")):
+        log_audit_event(uname, auth_session.get("role", "staff"), "password_change_failed", uname, status="denied")
+        return {"success": False, "error": "Current password is incorrect."}
+
+    salt_hex, hash_hex = _hash_password(new_pwd)
+    rec["salt"] = salt_hex
+    rec["password_hash"] = hash_hex
+    rec["password_updated_at"] = datetime.now().isoformat()
+    _save_admin_records(records)
+
+    revoke_subject_sessions("admin", uname)
+    log_audit_event(uname, auth_session.get("role", "staff"), "password_changed", uname)
+    return {"success": True, "message": "Password changed successfully. Please sign in again with your new password."}
+
+
+def admin_reset_staff_password(auth_session, username, new_password):
+    """Allow Super Admin / Store Owner to reset a staff user's password and revoke their sessions."""
+    denied = _require_admin(auth_session, required_perm="staff_manage")
+    if denied:
+        return denied
+    uname = (username or "").strip()
+    if not isinstance(new_password, str) or len(new_password) < 8:
+        return {"success": False, "error": "New password must be at least 8 characters."}
+
+    records = _load_admin_records()
+    rec = (records.get("staff") or {}).get(uname)
+    if not isinstance(rec, dict):
+        return {"success": False, "error": "Managed staff user not found."}
+
+    salt_hex, hash_hex = _hash_password(new_password)
+    rec["salt"] = salt_hex
+    rec["password_hash"] = hash_hex
+    rec["password_updated_at"] = datetime.now().isoformat()
+    _save_admin_records(records)
+
+    revoke_subject_sessions("admin", uname)
+    log_audit_event(auth_session.get("username"), auth_session.get("role", "admin"), "reset_staff_password", uname)
+    return {"success": True, "message": f"Reset password and revoked active sessions for '{uname}'."}
+
+
+def get_role_permissions_matrix():
+    """Return a clean tabular view of roles and granted permissions."""
+    return [
+        {"Role": role, "Permissions": ", ".join(sorted(perms))}
+        for role, perms in ROLE_PERMISSIONS.items()
+    ]

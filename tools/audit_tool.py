@@ -1,23 +1,15 @@
-import json
-import os
 from datetime import datetime
 from pathlib import Path
 
 from tools.db_store import insert_audit_row
+from tools.file_utils import atomic_write_json, locked_read_json
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 AUDIT_FILE = BASE_DIR / "memory" / "audit_log.json"
 
 
 def _load_logs():
-    if not AUDIT_FILE.exists():
-        return []
-    try:
-        with open(AUDIT_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (OSError, ValueError):
-        return []
+    return locked_read_json(AUDIT_FILE, [])
 
 
 def log_audit_event(actor, role, action, target_id="", details="", status="success"):
@@ -36,11 +28,7 @@ def log_audit_event(actor, role, action, target_id="", details="", status="succe
     logs = _load_logs()
     logs.append(entry)
     logs = logs[-500:]
-    AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = AUDIT_FILE.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(logs, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, AUDIT_FILE)
+    atomic_write_json(AUDIT_FILE, logs, indent=4, ensure_ascii=False)
 
     try:
         insert_audit_row(ts, entry["actor"], entry["role"], entry["action"], entry["target_id"], entry["status"], entry["details"])

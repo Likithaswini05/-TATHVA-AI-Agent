@@ -8,6 +8,7 @@ from pathlib import Path
 from tools.audit_tool import log_audit_event
 from tools.cart_tool import load_cart
 from tools.customer_memory import _write_memory, get_customer_memory, load_memory
+from tools.file_utils import atomic_write_json, locked_read_json
 from tools.offers_tool import get_active_dealer_id
 from tools.order_tool import get_customer_orders
 
@@ -22,22 +23,11 @@ ABANDONED_FILE = BASE_DIR / "data" / "abandoned_carts.json"
 
 
 def _load_abandoned_logs():
-    if not ABANDONED_FILE.exists():
-        return []
-    try:
-        with open(ABANDONED_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
-        return []
+    return locked_read_json(ABANDONED_FILE, [])
 
 
 def _save_abandoned_logs(rows):
-    ABANDONED_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ABANDONED_FILE.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(rows, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, ABANDONED_FILE)
+    atomic_write_json(ABANDONED_FILE, rows, indent=4, ensure_ascii=False)
 
 
 def set_customer_reminder_consent(customer_id, consent_given):
@@ -206,3 +196,71 @@ def admin_send_abandoned_cart_reminder(auth_session, customer_id, coupon_code=""
     _save_abandoned_logs(logs)
     log_audit_event(auth_session.get("username"), "admin", "abandoned_cart_reminder", cid, details=delivery_status)
     return {"success": True, "entry": entry, "message": detail}
+
+
+def admin_get_abandoned_cart_attribution(auth_session, dealer_id=None):
+    """Attribute post-reminder orders and coupon redemptions to abandoned cart recovery logs."""
+    from tools.order_tool import _load_orders
+
+    denied = _require_admin(auth_session)
+    if denied:
+        return denied
+    did = get_active_dealer_id(dealer_id)
+    logs = [l for l in _load_abandoned_logs() if get_active_dealer_id(l.get("dealer_id")) == did]
+    orders = [
+        o for o in _load_orders()
+        if get_active_dealer_id(o.get("dealer_id")) == did and str(o.get("status", "")).lower() != "cancelled"
+    ]
+
+    attributed = []
+    recovered_revenue = 0.0
+    coupon_attributed_count = 0
+    for rec in logs:
+        cid = rec.get("customer_id", "")
+        rec_ts = rec.get("created_at", "")
+        rec_cpn = str(rec.get("coupon_code") or "").strip().upper()
+        try:
+            rec_dt = datetime.fromisoformat(str(rec_ts))
+        except ValueError:
+            continue
+
+        matched_ord = None
+        for o in orders:
+            if str(o.get("phone", "")).strip() != cid:
+                continue
+            try:
+                odt = datetime.fromisoformat(str(o.get("order_date", "")))
+            except ValueError:
+                continue
+            if odt >= rec_dt:
+                matched_ord = o
+                break
+
+        if matched_ord:
+            used_cpn = str(matched_ord.get("applied_coupon_code") or "").strip().upper()
+            cpn_matched = bool(rec_cpn and used_cpn == rec_cpn)
+            if cpn_matched:
+                coupon_attributed_count += 1
+            amt = float(matched_ord.get("total_price", 0) or 0)
+            recovered_revenue = round(recovered_revenue + amt, 2)
+            attributed.append(
+                {
+                    "recovery_id": rec.get("recovery_id"),
+                    "customer_id": cid,
+                    "order_id": matched_ord.get("order_id"),
+                    "recovery_coupon": rec_cpn,
+                    "used_coupon": used_cpn,
+                    "coupon_matched": cpn_matched,
+                    "recovered_amount": amt,
+                }
+            )
+
+    return {
+        "success": True,
+        "dealer_id": did,
+        "total_reminders_logged": len(logs),
+        "recovered_orders": len(attributed),
+        "coupon_attributed_orders": coupon_attributed_count,
+        "recovered_revenue": recovered_revenue,
+        "attributions": attributed,
+    }

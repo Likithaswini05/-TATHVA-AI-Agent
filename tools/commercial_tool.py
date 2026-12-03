@@ -13,6 +13,8 @@ from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
 
 from tools.audit_tool import log_audit_event
+from tools.file_utils import atomic_write_json, locked_read_json
+from tools.session_store import create_session, revoke_session, validate_session
 
 load_dotenv()
 
@@ -22,7 +24,7 @@ ENQUIRY_FILE = BASE_DIR / "memory" / "enquiries.json"
 QUOTATION_FILE = BASE_DIR / "memory" / "quotations.json"
 ONBOARDING_FILE = BASE_DIR / "memory" / "onboarding.json"
 
-_ACTIVE_OWNER_SESSIONS = {}
+DEFAULT_OWNER_SESSION_TTL_MINUTES = 480
 
 ENQUIRY_STATUSES = [
     "New",
@@ -78,21 +80,18 @@ HANDOVER_CHECKLIST = [
 
 
 def _read_json(path, default):
-    if not path.exists():
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
+    return locked_read_json(path, default)
 
 
 def _write_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, path)
+    atomic_write_json(path, data, indent=4, ensure_ascii=False)
+
+
+def _owner_session_ttl_minutes():
+    try:
+        return max(5, int(os.getenv("TATHVA_OWNER_SESSION_TTL_MINUTES", DEFAULT_OWNER_SESSION_TTL_MINUTES)))
+    except ValueError:
+        return DEFAULT_OWNER_SESSION_TTL_MINUTES
 
 
 # ============================================================
@@ -150,9 +149,7 @@ def authenticate_owner(username, password):
     env_u = os.getenv("TATHVA_OWNER_USERNAME", "").strip()
     env_p = os.getenv("TATHVA_OWNER_PASSWORD", "").strip()
     if env_u and env_p and hmac.compare_digest(uname, env_u) and hmac.compare_digest(pwd, env_p):
-        tok = secrets.token_urlsafe(32)
-        sess = {"authenticated": True, "username": uname, "role": "owner", "token": tok, "login_at": datetime.now().isoformat()}
-        _ACTIVE_OWNER_SESSIONS[tok] = sess
+        sess = create_session("owner", uname, "owner", ttl_minutes=_owner_session_ttl_minutes())
         log_audit_event(uname, "owner", "owner_login")
         return {"success": True, "session": sess}
 
@@ -161,9 +158,7 @@ def authenticate_owner(username, password):
     if rec and rec.get("role") == "owner":
         _, cand = _hash_pw(pwd, rec.get("salt"))
         if hmac.compare_digest(cand, rec.get("password_hash", "")):
-            tok = secrets.token_urlsafe(32)
-            sess = {"authenticated": True, "username": uname, "role": "owner", "token": tok, "login_at": datetime.now().isoformat()}
-            _ACTIVE_OWNER_SESSIONS[tok] = sess
+            sess = create_session("owner", uname, "owner", ttl_minutes=_owner_session_ttl_minutes())
             log_audit_event(uname, "owner", "owner_login")
             return {"success": True, "session": sess}
 
@@ -173,9 +168,8 @@ def authenticate_owner(username, password):
 
 def logout_owner(owner_session):
     if isinstance(owner_session, dict):
-        tok = owner_session.get("token")
-        if tok:
-            _ACTIVE_OWNER_SESSIONS.pop(tok, None)
+        if owner_session.get("token"):
+            revoke_session(owner_session)
             log_audit_event(owner_session.get("username", "owner"), "owner", "owner_logout")
     return {"success": True, "message": "Signed out of Owner Portal."}
 
@@ -183,10 +177,7 @@ def logout_owner(owner_session):
 def verify_owner_session(owner_session):
     if not isinstance(owner_session, dict):
         return False
-    if owner_session.get("role") != "owner" or owner_session.get("authenticated") is not True:
-        return False
-    tok = owner_session.get("token")
-    return bool(tok and tok in _ACTIVE_OWNER_SESSIONS)
+    return validate_session(owner_session, "owner", allowed_roles={"owner"})
 
 
 def _require_owner(owner_session):

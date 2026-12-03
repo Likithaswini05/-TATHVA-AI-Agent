@@ -7,6 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from tools.audit_tool import log_audit_event
+from tools.file_utils import atomic_write_json, locked_read_json
 from tools.product_schema import effective_price
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -30,33 +31,21 @@ def _empty_store():
 
 
 def load_offers_store():
-    if not OFFERS_FILE.exists():
-        return _empty_store()
-    try:
-        with open(OFFERS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return _empty_store()
-        return {
-            "offers": data.get("offers", []) if isinstance(data.get("offers"), list) else [],
-            "coupons": data.get("coupons", []) if isinstance(data.get("coupons"), list) else [],
-            "redemptions": data.get("redemptions", []) if isinstance(data.get("redemptions"), list) else [],
-        }
-    except (OSError, ValueError):
-        return _empty_store()
+    data = locked_read_json(OFFERS_FILE, _empty_store())
+    return {
+        "offers": data.get("offers", []) if isinstance(data.get("offers"), list) else [],
+        "coupons": data.get("coupons", []) if isinstance(data.get("coupons"), list) else [],
+        "redemptions": data.get("redemptions", []) if isinstance(data.get("redemptions"), list) else [],
+    }
 
 
 def save_offers_store(store):
-    OFFERS_FILE.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "offers": list(store.get("offers") or []),
         "coupons": list(store.get("coupons") or []),
         "redemptions": list(store.get("redemptions") or []),
     }
-    tmp = OFFERS_FILE.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, OFFERS_FILE)
+    atomic_write_json(OFFERS_FILE, payload, indent=4, ensure_ascii=False)
 
 
 def _require_admin(auth_session, perm="offers"):

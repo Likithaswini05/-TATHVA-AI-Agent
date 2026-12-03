@@ -1,7 +1,8 @@
 from datetime import datetime
-import json
-import os
 from pathlib import Path
+
+from tools.file_utils import atomic_write_json, locked_read_json, scoped_customer_key
+from tools.product_tool import load_products
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -10,35 +11,25 @@ PRODUCT_FILE = BASE_DIR / "data" / "products.json"
 
 
 def load_cart():
-    if not CART_FILE.exists():
-        return {}
-
-    with open(CART_FILE, "r", encoding="utf-8") as file:
-        return json.load(file)
+    return locked_read_json(CART_FILE, {})
 
 
 def save_cart(cart):
-    CART_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CART_FILE.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as file:
-        json.dump(cart, file, indent=4)
-    os.replace(tmp, CART_FILE)
+    atomic_write_json(CART_FILE, cart, indent=4, ensure_ascii=False)
 
 
-def add_to_cart(customer_id, product_name, size, quantity=1):
-    if not all(isinstance(x, str) and x.strip() for x in
-               [customer_id, product_name, size]):
+def add_to_cart(customer_id, product_name, size, quantity=1, dealer_id=None):
+    if not all(isinstance(x, str) and x.strip() for x in [customer_id, product_name, size]):
         return {"success": False, "message": "Invalid customer or product details."}
 
     if type(quantity) is not int or quantity < 1:
         return {"success": False, "message": "Quantity must be a positive whole number."}
 
-    with open(PRODUCT_FILE, "r", encoding="utf-8") as file:
-        products = json.load(file)
+    products = load_products(dealer_id=dealer_id)
 
     product = next(
         (p for p in products if p["name"].lower() == product_name.strip().lower()),
-        None
+        None,
     )
 
     if not product:
@@ -46,14 +37,15 @@ def add_to_cart(customer_id, product_name, size, quantity=1):
 
     available_size = next(
         (s for s in product["sizes"] if s.lower() == size.strip().lower()),
-        None
+        None,
     )
 
     if not available_size:
         return {"success": False, "message": "Selected size is unavailable."}
 
     cart = load_cart()
-    customer_cart = cart.setdefault(customer_id, {})
+    ckey = scoped_customer_key(customer_id, dealer_id)
+    customer_cart = cart.setdefault(ckey, {})
 
     key = f"{product['name']}|{available_size}"
 
@@ -63,12 +55,14 @@ def add_to_cart(customer_id, product_name, size, quantity=1):
     if new_quantity > product["stock"]:
         return {
             "success": False,
-            "message": f"Only {product['stock']} items are available."
+            "message": f"Only {product['stock']} items are available.",
         }
 
     now_iso = datetime.now().isoformat()
     customer_cart[key] = {
         "product_name": product["name"],
+        "product_id": product.get("id", ""),
+        "dealer_id": product.get("dealer_id", "tathva_default"),
         "size": available_size,
         "quantity": new_quantity,
         "unit_price": product["price"],
@@ -80,13 +74,14 @@ def add_to_cart(customer_id, product_name, size, quantity=1):
 
     return {
         "success": True,
-        "message": f"{product['name']} added to your cart successfully."
+        "message": f"{product['name']} added to your cart successfully.",
     }
 
 
-def view_cart(customer_id):
+def view_cart(customer_id, dealer_id=None):
     cart = load_cart()
-    customer_cart = cart.get(customer_id, {})
+    ckey = scoped_customer_key(customer_id, dealer_id)
+    customer_cart = cart.get(ckey, {})
 
     if not customer_cart:
         return {"success": True, "message": "Your cart is empty.", "items": [], "total": 0}
@@ -98,21 +93,19 @@ def view_cart(customer_id):
         subtotal = item["unit_price"] * item["quantity"]
         total += subtotal
 
-        items.append({
-            **item,
-            "subtotal": subtotal
-        })
+        items.append({**item, "subtotal": subtotal})
 
     return {
         "success": True,
         "items": items,
-        "total": total
+        "total": total,
     }
 
 
-def remove_from_cart(customer_id, product_name, size):
+def remove_from_cart(customer_id, product_name, size, dealer_id=None):
     cart = load_cart()
-    customer_cart = cart.get(customer_id, {})
+    ckey = scoped_customer_key(customer_id, dealer_id)
+    customer_cart = cart.get(ckey, {})
 
     key = f"{product_name}|{size}"
 
@@ -122,20 +115,21 @@ def remove_from_cart(customer_id, product_name, size):
     del customer_cart[key]
 
     if not customer_cart:
-        cart.pop(customer_id, None)
+        cart.pop(ckey, None)
 
     save_cart(cart)
 
     return {"success": True, "message": "Product removed from your cart."}
 
 
-def clear_cart(customer_id):
+def clear_cart(customer_id, dealer_id=None):
     cart = load_cart()
+    ckey = scoped_customer_key(customer_id, dealer_id)
 
-    if customer_id not in cart:
+    if ckey not in cart:
         return {"success": False, "message": "Your cart is already empty."}
 
-    del cart[customer_id]
+    del cart[ckey]
     save_cart(cart)
 
     return {"success": True, "message": "Your cart has been cleared."}

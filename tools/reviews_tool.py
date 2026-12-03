@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from tools.audit_tool import log_audit_event
+from tools.file_utils import atomic_write_json, locked_read_json
 from tools.offers_tool import get_active_dealer_id
 from tools.order_tool import get_customer_orders
 
@@ -19,22 +20,11 @@ REVIEWS_FILE = BASE_DIR / "data" / "reviews.json"
 
 
 def _load_reviews():
-    if not REVIEWS_FILE.exists():
-        return []
-    try:
-        with open(REVIEWS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
-        return []
+    return locked_read_json(REVIEWS_FILE, [])
 
 
 def _save_reviews(rows):
-    REVIEWS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = REVIEWS_FILE.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(rows, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, REVIEWS_FILE)
+    atomic_write_json(REVIEWS_FILE, rows, indent=4, ensure_ascii=False)
 
 
 def get_verified_eligible_orders_for_product(customer_id, product_id="", product_name="", reviews_list=None):

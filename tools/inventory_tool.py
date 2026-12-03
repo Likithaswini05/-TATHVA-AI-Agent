@@ -5,6 +5,8 @@ from datetime import datetime
 from pathlib import Path
 
 from tools.audit_tool import log_audit_event
+from tools.db_store import sync_stock_movement_to_db
+from tools.file_utils import atomic_write_json, locked_read_json
 from tools.offers_tool import get_active_public_offers, get_active_dealer_id
 from tools.product_tool import load_products
 
@@ -16,30 +18,57 @@ def _require_admin(auth_session, perm="inventory"):
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ALERTS_FILE = BASE_DIR / "data" / "inventory_alerts.json"
+STOCK_MOVEMENTS_FILE = BASE_DIR / "data" / "stock_movements.json"
 
 
 def _load_alerts_store():
-    if not ALERTS_FILE.exists():
-        return {"alerts": [], "notification_log": []}
-    try:
-        with open(ALERTS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return {"alerts": [], "notification_log": []}
-        return {
-            "alerts": data.get("alerts", []) if isinstance(data.get("alerts"), list) else [],
-            "notification_log": data.get("notification_log", []) if isinstance(data.get("notification_log"), list) else [],
-        }
-    except (OSError, ValueError):
-        return {"alerts": [], "notification_log": []}
+    data = locked_read_json(ALERTS_FILE, {"alerts": [], "notification_log": []})
+    return {
+        "alerts": data.get("alerts", []) if isinstance(data.get("alerts"), list) else [],
+        "notification_log": data.get("notification_log", []) if isinstance(data.get("notification_log"), list) else [],
+    }
 
 
 def _save_alerts_store(store):
-    ALERTS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ALERTS_FILE.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(store, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, ALERTS_FILE)
+    atomic_write_json(ALERTS_FILE, store, indent=4, ensure_ascii=False)
+
+
+def record_stock_movement(
+    *,
+    product_id,
+    product_name,
+    delta,
+    stock_before,
+    stock_after,
+    reason,
+    reference_id="",
+    actor="system",
+    dealer_id=None,
+    note="",
+):
+    did = get_active_dealer_id(dealer_id)
+    entry = {
+        "movement_id": "STK-" + uuid.uuid4().hex[:8].upper(),
+        "dealer_id": did,
+        "product_id": str(product_id or ""),
+        "product_name": str(product_name or ""),
+        "delta": int(delta or 0),
+        "stock_before": int(stock_before or 0),
+        "stock_after": int(stock_after or 0),
+        "reason": str(reason or "adjustment"),
+        "reference_id": str(reference_id or ""),
+        "actor": str(actor or "system"),
+        "note": str(note or ""),
+        "created_at": datetime.now().isoformat(),
+    }
+    rows = locked_read_json(STOCK_MOVEMENTS_FILE, [])
+    rows.append(entry)
+    atomic_write_json(STOCK_MOVEMENTS_FILE, rows, indent=4, ensure_ascii=False)
+    try:
+        sync_stock_movement_to_db(entry)
+    except Exception:
+        pass
+    return entry
 
 
 def evaluate_inventory_alerts(products, default_threshold=3, dealer_id=None):
@@ -199,3 +228,86 @@ def admin_set_product_threshold(auth_session, product_id, threshold):
     except (TypeError, ValueError):
         return {"success": False, "error": "Threshold must be a non-negative integer."}
     return admin_update_product(auth_session, product_id, {"low_stock_threshold": thr})
+
+
+def admin_restock_product(auth_session, product_id, added_quantity, note="", dealer_id=None):
+    """Restock a product safely, record stock movement ledger, and resolve open alerts if above threshold."""
+    from tools.product_tool import save_products
+
+    denied = _require_admin(auth_session, perm="inventory")
+    if denied:
+        return denied
+    try:
+        qty = int(added_quantity)
+        if qty <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return {"success": False, "error": "Added restock quantity must be a positive whole number."}
+
+    did = get_active_dealer_id(dealer_id)
+    products = load_products(include_drafts=True)
+    target = next(
+        (p for p in products if str(p.get("id", "")).lower() == str(product_id or "").strip().lower() and get_active_dealer_id(p.get("dealer_id")) == did),
+        None,
+    )
+    if not target:
+        return {"success": False, "error": f"Product '{product_id}' not found for dealer '{did}'."}
+
+    before_stk = int(target.get("stock", 0) or 0)
+    after_stk = before_stk + qty
+    target["stock"] = after_stk
+    if target.get("basic", {}).get("status") == "Out of Stock" and after_stk > 0:
+        target["basic"]["status"] = "Active"
+    save_products(products)
+
+    mv = record_stock_movement(
+        product_id=target.get("id", ""),
+        product_name=target.get("name", ""),
+        delta=qty,
+        stock_before=before_stk,
+        stock_after=after_stk,
+        reason="manual_restock",
+        reference_id=target.get("id", ""),
+        actor=auth_session.get("username", "admin"),
+        dealer_id=did,
+        note=str(note or "").strip(),
+    )
+    admin_scan_and_record_alerts(auth_session, dealer_id=did)
+    log_audit_event(auth_session.get("username"), auth_session.get("role", "admin"), "restock_product", target.get("id", ""), details=f"+{qty} ({before_stk}->{after_stk})")
+    return {
+        "success": True,
+        "message": f"Restocked '{target.get('name')}' by +{qty} (Stock: {before_stk} → {after_stk}).",
+        "product": target,
+        "movement": mv,
+    }
+
+
+def admin_get_stock_movements(auth_session, product_id=None, limit=100, dealer_id=None):
+    """Return chronological stock movement history for reporting and audit."""
+    import csv
+    import io
+
+    denied = _require_admin(auth_session, perm="inventory_read")
+    if denied:
+        # fallback check for legacy 'inventory' permission
+        denied_w = _require_admin(auth_session, perm="inventory")
+        if denied_w:
+            return denied
+    did = get_active_dealer_id(dealer_id)
+    rows = locked_read_json(STOCK_MOVEMENTS_FILE, [])
+    filtered = [
+        r for r in rows
+        if get_active_dealer_id(r.get("dealer_id")) == did
+        and (not product_id or str(r.get("product_id", "")).lower() == str(product_id).strip().lower())
+    ]
+    filtered.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+    limited = filtered[: max(1, int(limit or 100))]
+
+    buf = io.StringIO()
+    cols = ["movement_id", "created_at", "product_id", "product_name", "reason", "delta", "stock_before", "stock_after", "reference_id", "actor", "note"]
+    writer = csv.DictWriter(buf, fieldnames=cols)
+    writer.writeheader()
+    for r in limited:
+        writer.writerow({c: r.get(c, "") for c in cols})
+
+    return {"success": True, "movements": limited, "csv": buf.getvalue()}

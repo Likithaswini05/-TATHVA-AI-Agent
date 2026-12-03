@@ -8,6 +8,8 @@ from openai import OpenAI
 from tools.product_tool import load_products, search_products, get_product_by_identifier
 from tools.product_schema import DEFAULT_SIZE_CHART, NOT_SPECIFIED
 from tools.studio_plus_tool import compare_general_fabrics, create_complete_look, FABRIC_REFERENCE_PROFILES
+from tools.business_config import load_business_config
+from tools.offers_tool import validate_and_price_order
 from tools.order_tool import save_order, get_order_status, cancel_customer_order
 from tools.companion_tool import (
     recommend_fresh_outfit_combinations,
@@ -235,7 +237,7 @@ ASSISTANT_TOOLS = [
     ),
     _make_tool(
         "prepare_order",
-        "Prepare an order summary for explicit customer confirmation. Does NOT place the order.",
+        "Prepare an order summary (with optional coupon code) for explicit customer confirmation. Does NOT place the order.",
         {
             "customer_name": STRING,
             "phone": STRING,
@@ -247,6 +249,8 @@ ASSISTANT_TOOLS = [
             "product_name": STRING,
             "size": STRING,
             "quantity": INTEGER,
+            "coupon_code": {"type": ["string", "null"]},
+            "payment_method": {"type": ["string", "null"]},
         },
         [
             "customer_name",
@@ -433,6 +437,17 @@ def transcribe_audio(audio_bytes, filename="voice.wav", language_mode="auto"):
         }
 
 
+def _invalid_mobile_result():
+    return {
+        "success": False,
+        "message": "Please enter and verify a valid 10-digit Indian mobile number first.",
+    }
+
+
+def _is_valid_mobile(cid):
+    return bool(isinstance(cid, str) and re.fullmatch(r"[6-9]\d{9}", cid.strip()))
+
+
 def execute_pending_confirmation(pending_action):
     """Execute a previously staged sensitive action after explicit user confirmation."""
     if not isinstance(pending_action, dict):
@@ -609,11 +624,8 @@ def run_assistant_turn(
                     result = {"count": len(found), "products": found}
 
                 elif tname == "add_to_cart":
-                    if not re.fullmatch(r"[6-9]\d{9}", cid):
-                        result = {
-                            "success": False,
-                            "message": "Please enter a valid 10-digit mobile number first.",
-                        }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
                     else:
                         result = add_to_cart(
                             cid,
@@ -623,109 +635,115 @@ def run_assistant_turn(
                         )
 
                 elif tname == "view_cart":
-                    if not re.fullmatch(r"[6-9]\d{9}", cid):
-                        result = {
-                            "success": False,
-                            "message": "Please enter a valid 10-digit mobile number first.",
-                        }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
                     else:
                         result = view_cart(cid)
 
                 elif tname == "remove_from_cart":
-                    result = remove_from_cart(
-                        cid,
-                        args.get("product_name", ""),
-                        args.get("size", ""),
-                    )
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
+                    else:
+                        result = remove_from_cart(
+                            cid,
+                            args.get("product_name", ""),
+                            args.get("size", ""),
+                        )
 
                 elif tname == "request_clear_cart":
-                    pending_action = {
-                        "type": "clear_cart",
-                        "label": "Clear Entire Shopping Cart",
-                        "summary": f"Remove all items from cart for {cid}.",
-                        "payload": {"customer_id": cid},
-                    }
-                    result = {
-                        "requires_confirmation": True,
-                        "message": "Confirmation requested to clear the shopping cart.",
-                    }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
+                    else:
+                        pending_action = {
+                            "type": "clear_cart",
+                            "label": "Clear Entire Shopping Cart",
+                            "summary": f"Remove all items from cart for {cid}.",
+                            "payload": {"customer_id": cid},
+                        }
+                        result = {
+                            "requires_confirmation": True,
+                            "message": "Confirmation requested to clear the shopping cart.",
+                        }
 
                 elif tname == "add_to_wishlist":
-                    if not re.fullmatch(r"[6-9]\d{9}", cid):
-                        result = {
-                            "success": False,
-                            "message": "Please enter a valid 10-digit mobile number first.",
-                        }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
                     else:
                         result = add_to_wishlist(cid, args.get("product_name", ""))
 
                 elif tname == "view_wishlist":
-                    if not re.fullmatch(r"[6-9]\d{9}", cid):
-                        result = {
-                            "success": False,
-                            "message": "Please enter a valid 10-digit mobile number first.",
-                        }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
                     else:
                         result = view_wishlist(cid)
 
                 elif tname == "remove_from_wishlist":
-                    result = remove_from_wishlist(cid, args.get("product_name", ""))
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
+                    else:
+                        result = remove_from_wishlist(cid, args.get("product_name", ""))
 
                 elif tname == "request_clear_wishlist":
-                    pending_action = {
-                        "type": "clear_wishlist",
-                        "label": "Clear Entire Wishlist",
-                        "summary": f"Remove all items from wishlist for {cid}.",
-                        "payload": {"customer_id": cid},
-                    }
-                    result = {
-                        "requires_confirmation": True,
-                        "message": "Confirmation requested to clear the wishlist.",
-                    }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
+                    else:
+                        pending_action = {
+                            "type": "clear_wishlist",
+                            "label": "Clear Entire Wishlist",
+                            "summary": f"Remove all items from wishlist for {cid}.",
+                            "payload": {"customer_id": cid},
+                        }
+                        result = {
+                            "requires_confirmation": True,
+                            "message": "Confirmation requested to clear the wishlist.",
+                        }
 
                 elif tname == "add_to_favourites":
-                    if not re.fullmatch(r"[6-9]\d{9}", cid):
-                        result = {
-                            "success": False,
-                            "message": "Please enter a valid 10-digit mobile number first.",
-                        }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
                     else:
                         result = add_to_favourites(cid, args.get("product_name", ""))
 
                 elif tname == "view_favourites":
-                    if not re.fullmatch(r"[6-9]\d{9}", cid):
-                        result = {
-                            "success": False,
-                            "message": "Please enter a valid 10-digit mobile number first.",
-                        }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
                     else:
                         result = view_favourites(cid)
 
                 elif tname == "remove_from_favourites":
-                    result = remove_from_favourites(cid, args.get("product_name", ""))
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
+                    else:
+                        result = remove_from_favourites(cid, args.get("product_name", ""))
 
                 elif tname == "request_clear_favourites":
-                    pending_action = {
-                        "type": "clear_favourites",
-                        "label": "Clear All Favourites",
-                        "summary": f"Remove all favourite items for {cid}.",
-                        "payload": {"customer_id": cid},
-                    }
-                    result = {
-                        "requires_confirmation": True,
-                        "message": "Confirmation requested to clear favourites.",
-                    }
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
+                    else:
+                        pending_action = {
+                            "type": "clear_favourites",
+                            "label": "Clear All Favourites",
+                            "summary": f"Remove all favourite items for {cid}.",
+                            "payload": {"customer_id": cid},
+                        }
+                        result = {
+                            "requires_confirmation": True,
+                            "message": "Confirmation requested to clear favourites.",
+                        }
 
                 elif tname == "save_customer_preference":
-                    result = save_customer_preference(
-                        cid,
-                        args.get("preference", ""),
-                        args.get("value", ""),
-                    )
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
+                    else:
+                        result = save_customer_preference(
+                            cid,
+                            args.get("preference", ""),
+                            args.get("value", ""),
+                        )
 
                 elif tname == "get_customer_memory":
-                    if cid == "__UNAUTHORIZED_CROSS_CUSTOMER__":
-                        result = {"success": False, "message": "Access denied: cannot view another customer's profile."}
+                    if not _is_valid_mobile(cid):
+                        result = _invalid_mobile_result()
                     else:
                         result = get_customer_memory(cid)
 
@@ -911,30 +929,79 @@ def run_assistant_turn(
                         "size",
                         "quantity",
                     ]
+                    if active_cid and not str(args.get("phone") or "").strip():
+                        args["phone"] = active_cid
                     missing = [f for f in required if args.get(f) in ("", None)]
+                    order_phone = str(args.get("phone") or "").strip()
                     if missing:
                         result = {
                             "success": False,
                             "message": "Missing order details: " + ", ".join(missing),
                         }
-                    else:
-                        order_payload = {f: args[f] for f in required}
-                        pending_action = {
-                            "type": "place_order",
-                            "label": "Confirm & Place Order",
-                            "summary": (
-                                f"{order_payload['product_name']} (Size {order_payload['size']}, "
-                                f"Qty {order_payload['quantity']}) → {order_payload['customer_name']}, "
-                                f"{order_payload['house_number']}, {order_payload['street']}, "
-                                f"{order_payload['city']}, {order_payload['state']} - {order_payload['pincode']}"
-                            ),
-                            "payload": order_payload,
-                        }
+                    elif active_cid and order_phone != active_cid:
                         result = {
-                            "requires_confirmation": True,
-                            "message": "Order summary prepared. Ask the customer for explicit confirmation before placing.",
-                            "order_summary": order_payload,
+                            "success": False,
+                            "message": "Access denied: cannot place an order under a different customer mobile number.",
                         }
+                    elif not _is_valid_mobile(order_phone):
+                        result = _invalid_mobile_result()
+                    else:
+                        prod = get_product_by_identifier(args.get("product_name", ""))
+                        if not prod:
+                            result = {"success": False, "message": "Product not found in the catalogue."}
+                        else:
+                            qty = int(args.get("quantity", 1) or 1)
+                            if qty < 1 or qty > int(prod.get("stock", 0) or 0):
+                                result = {"success": False, "message": f"Only {prod.get('stock', 0)} item(s) available in stock."}
+                            else:
+                                biz_cfg = load_business_config()
+                                cpn_code = str(args.get("coupon_code") or "").strip().upper()
+                                pm = str(args.get("payment_method") or "COD").strip().upper()
+                                if pm not in ("COD", "UPI"):
+                                    pm = "COD"
+                                pricing = validate_and_price_order(
+                                    prod,
+                                    qty,
+                                    customer_id=order_phone,
+                                    coupon_code=cpn_code,
+                                    dealer_id=biz_cfg.get("dealer_id"),
+                                    business_config=biz_cfg,
+                                )
+                                if not pricing.get("success"):
+                                    result = {"success": False, "message": pricing.get("error", "Coupon or pricing validation failed.")}
+                                else:
+                                    order_payload = {f: args[f] for f in required}
+                                    order_payload["coupon_code"] = pricing.get("applied_coupon_code", "")
+                                    order_payload["payment_method"] = pm
+                                    disc_note = (
+                                        f" | Coupon {pricing['applied_coupon_code']}: -₹{pricing['discount_amount']:,.2f}"
+                                        if pricing.get("discount_amount", 0) > 0
+                                        else ""
+                                    )
+                                    pending_action = {
+                                        "type": "place_order",
+                                        "label": "Confirm & Place Order",
+                                        "summary": (
+                                            f"{order_payload['product_name']} (Size {order_payload['size']}, "
+                                            f"Qty {order_payload['quantity']}){disc_note} | Total ₹{pricing['final_total']:,.2f} ({pm}) → "
+                                            f"{order_payload['customer_name']}, {order_payload['house_number']}, "
+                                            f"{order_payload['street']}, {order_payload['city']}, "
+                                            f"{order_payload['state']} - {order_payload['pincode']}"
+                                        ),
+                                        "payload": order_payload,
+                                    }
+                                    result = {
+                                        "requires_confirmation": True,
+                                        "message": "Order summary prepared with verified pricing. Ask the customer for explicit confirmation before placing.",
+                                        "order_summary": order_payload,
+                                        "pricing": {
+                                            "subtotal": pricing["subtotal"],
+                                            "discount_amount": pricing["discount_amount"],
+                                            "applied_coupon_code": pricing["applied_coupon_code"],
+                                            "delivery_charge": pricing["delivery_charge"],
+                                            "final_total": pricing["final_total"],
+                                        },
+                                    }
 
                 else:
                     result = {"success": False, "message": f"Unknown tool: {tname}"}

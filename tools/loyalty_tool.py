@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from tools.audit_tool import log_audit_event
+from tools.file_utils import atomic_write_json, locked_read_json
 from tools.offers_tool import get_active_dealer_id
 
 
@@ -27,7 +28,26 @@ DEFAULT_LOYALTY_CONFIG = {
     "max_redeem_percent": 25.0,
     "referral_bonus_referrer": 100,
     "referral_bonus_referee": 50,
+    "tier_silver_points": 500,
+    "tier_gold_points": 2000,
+    "tier_royal_points": 5000,
 }
+
+
+def compute_loyalty_tier(lifetime_earned: int, cfg: dict | None = None) -> dict:
+    """Determine customer loyalty tier from lifetime earned points."""
+    c = cfg or DEFAULT_LOYALTY_CONFIG
+    pts = max(0, int(lifetime_earned or 0))
+    s_thr = int(c.get("tier_silver_points", 500) or 500)
+    g_thr = int(c.get("tier_gold_points", 2000) or 2000)
+    r_thr = int(c.get("tier_royal_points", 5000) or 5000)
+    if pts >= r_thr:
+        return {"tier": "Royal Couture", "next_tier": None, "points_to_next": 0}
+    if pts >= g_thr:
+        return {"tier": "Gold", "next_tier": "Royal Couture", "points_to_next": r_thr - pts}
+    if pts >= s_thr:
+        return {"tier": "Silver", "next_tier": "Gold", "points_to_next": g_thr - pts}
+    return {"tier": "Bronze", "next_tier": "Silver", "points_to_next": s_thr - pts}
 
 
 def _empty_loyalty_store():
@@ -35,28 +55,16 @@ def _empty_loyalty_store():
 
 
 def load_loyalty_store():
-    if not LOYALTY_FILE.exists():
-        return _empty_loyalty_store()
-    try:
-        with open(LOYALTY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return _empty_loyalty_store()
-        return {
-            "configs": data.get("configs", {}) if isinstance(data.get("configs"), dict) else {},
-            "accounts": data.get("accounts", {}) if isinstance(data.get("accounts"), dict) else {},
-            "transactions": data.get("transactions", []) if isinstance(data.get("transactions"), list) else [],
-        }
-    except (OSError, ValueError):
-        return _empty_loyalty_store()
+    data = locked_read_json(LOYALTY_FILE, _empty_loyalty_store())
+    return {
+        "configs": data.get("configs", {}) if isinstance(data.get("configs"), dict) else {},
+        "accounts": data.get("accounts", {}) if isinstance(data.get("accounts"), dict) else {},
+        "transactions": data.get("transactions", []) if isinstance(data.get("transactions"), list) else [],
+    }
 
 
 def save_loyalty_store(store):
-    LOYALTY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = LOYALTY_FILE.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(store, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, LOYALTY_FILE)
+    atomic_write_json(LOYALTY_FILE, store, indent=4, ensure_ascii=False)
 
 
 def get_dealer_loyalty_config(dealer_id=None, loyalty_store=None):
@@ -113,11 +121,17 @@ def get_customer_loyalty(customer_id, dealer_id=None, loyalty_store=None):
         if get_active_dealer_id(t.get("dealer_id")) == did and t.get("customer_id") == cid
     ]
     txs.sort(key=lambda t: t.get("created_at", ""), reverse=True)
+    cfg_now = get_dealer_loyalty_config(did, store)
+    tier_info = compute_loyalty_tier(acc.get("lifetime_earned", 0), cfg_now)
+    acc_out = copy.deepcopy(acc)
+    acc_out["tier"] = tier_info["tier"]
+    acc_out["next_tier"] = tier_info["next_tier"]
+    acc_out["points_to_next_tier"] = tier_info["points_to_next"]
     return {
         "success": True,
         "dealer_id": did,
-        "account": copy.deepcopy(acc),
-        "config": get_dealer_loyalty_config(did, store),
+        "account": acc_out,
+        "config": cfg_now,
         "transactions": txs,
     }
 

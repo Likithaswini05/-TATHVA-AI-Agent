@@ -8,6 +8,17 @@ import streamlit as st
 from tools.business_config import load_business_config
 from tools.cart_tool import add_to_cart, clear_cart, remove_from_cart, view_cart
 from tools.companion_ui import render_companion_page
+from tools.customer_auth import (
+    authenticate_customer_pin,
+    get_otp_provider_status,
+    has_customer_pin,
+    logout_customer,
+    mask_mobile,
+    request_customer_otp,
+    set_customer_pin,
+    verify_customer_otp,
+    verify_customer_session,
+)
 from tools.customer_memory import (
     get_customer_memory,
     get_delivery_address,
@@ -41,9 +52,9 @@ from tools.offers_tool import (
 from tools.order_tool import cancel_customer_order, get_order_status, save_order
 from tools.product_detail_ui import render_product_detail_page
 from tools.gst_billing_tool import generate_order_invoice_pdf_bytes
-from tools.returns_tool import RETURN_TYPES, get_customer_returns, request_return_or_exchange
+from tools.returns_tool import RETURN_REASONS, RETURN_TYPES, get_customer_returns, request_return_or_exchange
 from tools.reviews_tool import get_product_reviews_summary
-from tools.trend_advisor_tool import get_public_trending_products
+from tools.trend_advisor_tool import get_customer_fashion_recommendations, get_public_trending_products
 from tools.product_tool import (
     get_product_by_identifier,
     get_similar_products,
@@ -805,28 +816,108 @@ def render_customer_storefront(
             unsafe_allow_html=True,
         )
         st.sidebar.divider()
-        customer_id = st.sidebar.text_input(
-            "Customer Mobile Number",
-            placeholder="10-digit Indian mobile number",
-            max_chars=10,
-            key="customer_mobile",
-        ).strip()
+        cust_session = st.session_state.get("customer_auth_session")
+        is_cust_authed = verify_customer_session(cust_session)
+        if not is_cust_authed and cust_session:
+            st.session_state["customer_auth_session"] = None
 
-        if customer_id and not valid_phone(customer_id):
-            st.sidebar.warning("Enter a valid 10-digit Indian mobile number (starts with 6–9).")
-        elif valid_phone(customer_id):
+        if is_cust_authed:
+            customer_id = str(cust_session.get("customer_id", "")).strip()
             saved_profile_addr = get_delivery_address(customer_id)
+            st.sidebar.success(f"🔓 Signed in: {mask_mobile(customer_id)}")
             if saved_profile_addr:
-                st.sidebar.success("Profile linked • Saved delivery address found")
+                st.sidebar.caption("Verified profile • Saved delivery address ready")
             else:
-                st.sidebar.info("Profile linked • Ready to shop")
+                st.sidebar.caption("Verified profile • Ready to shop")
+
+            with st.sidebar.expander("🔐 Security PIN Settings", expanded=False):
+                pin_label = "Change Security PIN" if has_customer_pin(customer_id) else "Set 4–8 Digit Security PIN"
+                new_pin_1 = st.text_input(pin_label, type="password", max_chars=8, key="cust_pin_set_1")
+                new_pin_2 = st.text_input("Confirm Security PIN", type="password", max_chars=8, key="cust_pin_set_2")
+                if st.button("Save Security PIN", key="cust_pin_save_btn", use_container_width=True):
+                    if new_pin_1 != new_pin_2:
+                        st.sidebar.error("PIN entries do not match.")
+                    else:
+                        pin_res = set_customer_pin(customer_id, new_pin_1, auth_session=cust_session)
+                        if pin_res.get("success"):
+                            st.sidebar.success(pin_res["message"])
+                        else:
+                            st.sidebar.error(pin_res.get("error", "Could not save PIN."))
+
+            if st.sidebar.button("🚪 Sign Out", key="cust_logout_btn", use_container_width=True):
+                logout_customer(cust_session)
+                st.session_state["customer_auth_session"] = None
+                st.session_state.pop("cust_dev_otp_preview", None)
+                st.rerun()
         else:
-            st.sidebar.caption("Enter your mobile number to sync Cart, Wishlist, Favourites & Saved Address.")
+            customer_id = ""
+            st.sidebar.markdown("**🔐 Customer Sign-In Required**")
+            st.sidebar.caption("Verify via OTP or PIN to access Cart, Orders, Addresses, Measurements & Wardrobe.")
+            auth_tab_otp, auth_tab_pin = st.sidebar.tabs(["OTP Sign-In", "PIN Sign-In"])
+
+            with auth_tab_otp:
+                otp_phone = st.text_input(
+                    "Mobile Number",
+                    placeholder="10-digit Indian mobile",
+                    max_chars=10,
+                    key="cust_auth_otp_phone",
+                ).strip()
+                prov_info = get_otp_provider_status()
+                if not prov_info["provider_configured"]:
+                    if prov_info["dev_mode_enabled"]:
+                        st.warning("DEV-ONLY AUTH MODE active (`TATHVA_DEV_AUTH_MODE=1`). Do not enable in production.")
+                    else:
+                        st.info("No live OTP provider configured. Sign in with your PIN or configure WhatsApp/OTP provider.")
+
+                if st.button("Send OTP", key="cust_send_otp_btn", use_container_width=True):
+                    otp_req = request_customer_otp(otp_phone)
+                    if otp_req.get("success"):
+                        st.session_state["cust_otp_pending_phone"] = otp_phone
+                        if otp_req.get("dev_mode") and otp_req.get("dev_otp_preview"):
+                            st.session_state["cust_dev_otp_preview"] = otp_req["dev_otp_preview"]
+                        else:
+                            st.session_state.pop("cust_dev_otp_preview", None)
+                        st.success(otp_req.get("message", "OTP sent."))
+                    else:
+                        st.session_state.pop("cust_dev_otp_preview", None)
+                        st.error(otp_req.get("error", "Could not send OTP."))
+
+                if st.session_state.get("cust_dev_otp_preview") and prov_info.get("dev_mode_enabled"):
+                    st.info(f"[DEV ONLY] OTP: `{st.session_state['cust_dev_otp_preview']}`")
+
+                otp_code = st.text_input("Enter 6-Digit OTP", max_chars=6, key="cust_auth_otp_code").strip()
+                if st.button("Verify OTP & Sign In", key="cust_verify_otp_btn", type="primary", use_container_width=True):
+                    target_ph = otp_phone or st.session_state.get("cust_otp_pending_phone", "")
+                    v_res = verify_customer_otp(target_ph, otp_code)
+                    if v_res.get("success"):
+                        st.session_state["customer_auth_session"] = v_res["session"]
+                        st.session_state.pop("cust_dev_otp_preview", None)
+                        st.success("Verified! Signing in...")
+                        st.rerun()
+                    else:
+                        st.error(v_res.get("error", "OTP verification failed."))
+
+            with auth_tab_pin:
+                pin_phone = st.text_input(
+                    "Mobile Number",
+                    placeholder="10-digit Indian mobile",
+                    max_chars=10,
+                    key="cust_auth_pin_phone",
+                ).strip()
+                pin_val = st.text_input("Security PIN", type="password", max_chars=8, key="cust_auth_pin_val").strip()
+                if st.button("Sign In with PIN", key="cust_verify_pin_btn", type="primary", use_container_width=True):
+                    p_res = authenticate_customer_pin(pin_phone, pin_val)
+                    if p_res.get("success"):
+                        st.session_state["customer_auth_session"] = p_res["session"]
+                        st.success("Signed in!")
+                        st.rerun()
+                    else:
+                        st.error(p_res.get("error", "PIN sign-in failed."))
 
         st.sidebar.divider()
-        cart_count = len(safe_cart(customer_id).get("items", [])) if valid_phone(customer_id) else 0
-        wish_count = len(safe_wishlist(customer_id).get("items", [])) if valid_phone(customer_id) else 0
-        fav_count = len(safe_favourites(customer_id).get("items", [])) if valid_phone(customer_id) else 0
+        cart_count = len(safe_cart(customer_id).get("items", [])) if is_cust_authed and valid_phone(customer_id) else 0
+        wish_count = len(safe_wishlist(customer_id).get("items", [])) if is_cust_authed and valid_phone(customer_id) else 0
+        fav_count = len(safe_favourites(customer_id).get("items", [])) if is_cust_authed and valid_phone(customer_id) else 0
 
         page = st.sidebar.radio(
             "Navigation",
@@ -850,11 +941,8 @@ def render_customer_storefront(
         )
 
         def require_customer():
-            if not customer_id:
-                st.warning("Please enter your 10-digit mobile number in the sidebar first.")
-                return False
-            if not valid_phone(customer_id):
-                st.warning("Please enter a valid 10-digit Indian mobile number.")
+            if not is_cust_authed or not customer_id or not valid_phone(customer_id):
+                st.warning("🔐 Please sign in with OTP or PIN in the sidebar to access your private customer account.")
                 return False
             return True
 
@@ -1119,6 +1207,27 @@ def render_customer_storefront(
                             st.caption(f"{format_rule_summary(hc)} | Valid till: {hc.get('expiry_date') or 'Open'}")
 
             st.markdown('<div class="section-title">Featured Designer Pieces</div>', unsafe_allow_html=True)
+            with st.expander("✨ AI Fashion Stylist & Occasion Finder (In-Stock Only)", expanded=False):
+                fc1, fc2, fc3, fc4 = st.columns(4)
+                with fc1:
+                    ai_occ = st.selectbox("Occasion", ["All", "Wedding", "Festive", "Party", "Casual"], key=_k("ai_occ_sel"))
+                with fc2:
+                    ai_seas = st.selectbox("Season", ["All", "Summer", "Winter", "Monsoon", "Festive"], key=_k("ai_seas_sel"))
+                with fc3:
+                    ai_col = st.text_input("Colour Preference", placeholder="e.g., Pink, Wine", key=_k("ai_col_inp"))
+                with fc4:
+                    ai_bgt = st.number_input("Max Budget (₹, 0 = Any)", min_value=0, value=0, step=500, key=_k("ai_bgt_inp"))
+                if st.button("✨ Curate My Outfits", key=_k("ai_curate_btn"), type="primary"):
+                    rec = get_customer_fashion_recommendations(
+                        occasion="" if ai_occ == "All" else ai_occ,
+                        season="" if ai_seas == "All" else ai_seas,
+                        budget=ai_bgt if ai_bgt > 0 else None,
+                        colour_preference=ai_col,
+                        customer_id=customer_id,
+                        dealer_id=active_dealer_id,
+                        products_override=products,
+                    )
+                    st.markdown(rec.get("styling_advice", ""))
             if products:
                 cols = st.columns(min(3, len(products)))
                 for idx, product in enumerate(products[:3]):
@@ -1877,7 +1986,15 @@ def render_customer_storefront(
                         city = st.text_input("City / Town", key=_k("chk_city"))
                         pincode = st.text_input("6-digit PIN Code", max_chars=6, key=_k("chk_pincode"))
                     with c2:
-                        phone = st.text_input("Mobile Number", value=customer_id, max_chars=10, key=_k("chk_phone"))
+                        phone = st.text_input(
+                            "Mobile Number (Verified)",
+                            value=customer_id,
+                            max_chars=10,
+                            disabled=not demo_mode,
+                            key=_k("chk_phone"),
+                        )
+                        if not demo_mode:
+                            phone = customer_id
                         street = st.text_input("Street / Area / Locality", key=_k("chk_street"))
                         state = st.text_input("State", key=_k("chk_state"))
 
@@ -2272,11 +2389,21 @@ def render_customer_storefront(
                                 with st.expander(f"🔄 Request Return / Size Exchange ({oid})"):
                                     with st.form(f"cust_rma_form_{oid}"):
                                         rt = st.selectbox("Request Type", RETURN_TYPES, key=f"cust_rt_{oid}")
+                                        r_reason_sel = st.selectbox("Reason Category", RETURN_REASONS, key=f"cust_rrsel_{oid}")
                                         r_sz = st.text_input("Requested New Size (for Size Exchange)", placeholder="e.g., L", key=f"cust_rsz_{oid}")
-                                        r_why = st.text_area("Reason for Return / Exchange *", key=f"cust_rwhy_{oid}")
+                                        r_why = st.text_area("Additional Details *", key=f"cust_rwhy_{oid}")
+                                        r_img = st.file_uploader("Optional Photo Evidence (PNG/JPG/WEBP)", type=["png", "jpg", "jpeg", "webp"], key=f"cust_rimg_{oid}")
                                         if st.form_submit_button("Submit Return / Exchange Request", use_container_width=True):
+                                            full_reason = f"{r_reason_sel}: {r_why.strip()}" if r_why.strip() else r_reason_sel
                                             rr = request_return_or_exchange(
-                                                customer_id, oid, rt, r_why, requested_size=r_sz, dealer_id=active_dealer_id,
+                                                customer_id,
+                                                oid,
+                                                rt,
+                                                full_reason,
+                                                requested_size=r_sz,
+                                                dealer_id=active_dealer_id,
+                                                evidence_bytes=r_img.getvalue() if r_img is not None else None,
+                                                evidence_filename=r_img.name if r_img is not None else "",
                                             )
                                             if show_result(rr, "Request submitted!"):
                                                 st.rerun()

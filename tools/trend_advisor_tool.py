@@ -1,11 +1,24 @@
 import json
 from collections import Counter
 
+from tools.customer_memory import get_customer_memory
 from tools.offers_tool import get_active_dealer_id
 from tools.order_tool import _load_orders
+from tools.product_schema import effective_price
 from tools.product_tool import load_products
 from tools.style_studio_tool import _call_groq_text, _language_instruction
 from tools.wishlist_tool import load_wishlist
+
+COLOUR_PAIRING_GUIDE = {
+    "pink": ["Antique Gold", "Ivory", "Mint Green", "Royal Wine"],
+    "royal wine": ["Antique Gold", "Blush Pink", "Champagne Beige"],
+    "wine": ["Antique Gold", "Ivory", "Rose Gold"],
+    "green": ["Antique Gold", "Vibrant Pink", "Mustard Yellow"],
+    "peacock teal": ["Antique Gold", "Coral Pink", "Ivory"],
+    "royal blue": ["Silver Zari", "Antique Gold", "Blush Pink"],
+    "gold": ["Royal Wine", "Emerald Green", "Maroon"],
+    "red": ["Antique Gold", "Ivory", "Emerald Green"],
+}
 
 
 def compute_sales_trend_signals(
@@ -182,3 +195,178 @@ def get_public_trending_products(limit=3, dealer_id=None, products_override=None
         if p and int(p.get("stock", 0) or 0) > 0:
             ordered.append({"product": p, "units_sold": row["units_sold"], "wishlist_saves": row["wishlist_saves"]})
     return ordered[:limit]
+
+
+def compute_demand_forecast(dealer_id=None, products_override=None, orders_override=None, wishlist_override=None):
+    """Forecast product demand & seasonal buying gaps strictly from actual inventory & sales signals."""
+    did = get_active_dealer_id(dealer_id)
+    products = products_override if isinstance(products_override, list) else load_products(dealer_id=did)
+    signals = compute_sales_trend_signals(
+        dealer_id=did,
+        products_override=products,
+        orders_override=orders_override,
+        wishlist_override=wishlist_override,
+    )
+    sold_map = {r["product_name"]: r["units_sold"] for r in signals.get("top_products", [])}
+    season_counts = Counter((p.get("basic") or {}).get("season") or "All-Season" for p in products)
+
+    sku_forecasts = []
+    for p in products:
+        pname = p.get("name", "")
+        stk = int(p.get("stock", 0) or 0)
+        thr = int(p.get("low_stock_threshold", 3) or 3)
+        sold = int(sold_map.get(pname, 0) or 0)
+        if signals["insufficient_sales_history"]:
+            priority = "Insufficient Sales History"
+        elif stk <= 0:
+            priority = "Immediate Reorder (Out of Stock)" if sold > 0 else "Out of Stock (No Sales Yet)"
+        elif stk <= thr and sold > 0:
+            priority = "High Priority Restock"
+        elif sold > 0:
+            priority = "Healthy Demand"
+        else:
+            priority = "Low Velocity"
+        sku_forecasts.append(
+            {
+                "product_id": p.get("id", ""),
+                "product_name": pname,
+                "category": p.get("category", ""),
+                "current_stock": stk,
+                "units_sold": sold,
+                "forecast_status": priority,
+            }
+        )
+
+    return {
+        "dealer_id": did,
+        "insufficient_sales_history": signals["insufficient_sales_history"],
+        "sku_forecasts": sku_forecasts,
+        "seasonal_catalogue_coverage": dict(season_counts),
+        "stock_gaps": signals["restock_opportunities"],
+        "trending_categories": signals["top_categories"],
+    }
+
+
+def _suggest_colour_pairings(color_name: str) -> list[str]:
+    low = str(color_name or "").strip().lower()
+    for k, pairings in COLOUR_PAIRING_GUIDE.items():
+        if k in low or low in k:
+            return pairings
+    return ["Antique Gold", "Warm Ivory", "Peacock Teal"]
+
+
+def get_customer_fashion_recommendations(
+    *,
+    occasion="",
+    season="",
+    budget=None,
+    colour_preference="",
+    customer_id="",
+    language="English",
+    dealer_id=None,
+    products_override=None,
+    orders_override=None,
+    limit=5,
+):
+    """Recommend real in-stock boutique outfits for occasion/season/budget/colour/personal style."""
+    did = get_active_dealer_id(dealer_id)
+    products = products_override if isinstance(products_override, list) else load_products(dealer_id=did)
+    in_stock = [p for p in products if int(p.get("stock", 0) or 0) > 0]
+
+    cust_mem = get_customer_memory(customer_id, dealer_id=did) if customer_id else {}
+    pref_col = str(colour_preference or cust_mem.get("preferred_colour") or "").strip()
+    pref_style = str(cust_mem.get("preferred_style") or "").strip()
+    occ_q = str(occasion or "").strip().lower()
+    seas_q = str(season or "").strip().lower()
+    col_q = pref_col.lower()
+    budget_val = float(budget) if budget not in (None, "", 0) else None
+
+    scored = []
+    for p in in_stock:
+        eff_p, _ = effective_price(p)
+        if budget_val is not None and eff_p > budget_val:
+            continue
+        score = 1
+        basic = p.get("basic") or {}
+        occ_blob = " ".join(basic.get("occasion", [])).lower() + " " + str(p.get("description", "")).lower()
+        seas_blob = (str(basic.get("season", "")) + " " + str((p.get("fabric") or {}).get("seasonal_suitability", ""))).lower()
+        col_blob = (str(p.get("color", "")) + " " + " ".join(basic.get("color_variations", []))).lower()
+        style_blob = (str(p.get("name", "")) + " " + str(p.get("category", "")) + " " + str(p.get("description", ""))).lower()
+
+        if occ_q and occ_q in occ_blob:
+            score += 4
+        if seas_q and seas_q in seas_blob:
+            score += 3
+        if col_q and col_q in col_blob:
+            score += 3
+        if pref_style and pref_style.lower() in style_blob:
+            score += 2
+        scored.append((score, eff_p, p))
+
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    matched_products = [t[2] for t in scored[: max(1, int(limit or 5))]]
+
+    trending = get_public_trending_products(
+        limit=3,
+        dealer_id=did,
+        products_override=products,
+        orders_override=orders_override,
+    )
+    colour_combos = {
+        p.get("name", ""): _suggest_colour_pairings(p.get("color", ""))
+        for p in matched_products
+    }
+
+    if not matched_products:
+        return {
+            "success": True,
+            "dealer_id": did,
+            "recommended_products": [],
+            "colour_combinations": {},
+            "trending_now": trending,
+            "styling_advice": "No in-stock outfits matched that exact budget or filter yet. Try increasing your budget or clearing optional filters.",
+            "ai_powered": False,
+        }
+
+    # Honest AI styling summary using only returned in-stock products
+    catalogue_facts = [
+        {
+            "name": p.get("name"),
+            "category": p.get("category"),
+            "color": p.get("color"),
+            "price": effective_price(p)[0],
+            "stock": p.get("stock"),
+            "sizes": p.get("sizes"),
+            "pairings": colour_combos.get(p.get("name", ""), []),
+        }
+        for p in matched_products
+    ]
+    sys_prompt = (
+        "You are TATHVA's Luxury Indian Fashion Stylist. "
+        + _language_instruction(language)
+        + " Recommend ONLY from the supplied in-stock catalogue JSON. Never invent prices, stock, or products."
+    )
+    user_prompt = (
+        f"Occasion={occasion or 'Any'}, Season={season or 'Any'}, Budget={budget_val or 'Any'}, "
+        f"PreferredColour={pref_col or 'Any'}.\nIn-Stock Matches:\n{json.dumps(catalogue_facts, ensure_ascii=False)}"
+    )
+    ai_advice, ai_err = _call_groq_text(sys_prompt, user_prompt, temperature=0.3)
+
+    if not ai_advice:
+        lines = ["### Curated In-Stock Recommendations"]
+        for cf in catalogue_facts:
+            lines.append(
+                f"- **{cf['name']}** ({cf['category']} · {cf['color']}) — ₹{cf['price']:,.0f} "
+                f"({cf['stock']} in stock) · Pairs well with: {', '.join(cf['pairings'])}"
+            )
+        ai_advice = "\n".join(lines)
+
+    return {
+        "success": True,
+        "dealer_id": did,
+        "recommended_products": matched_products,
+        "colour_combinations": colour_combos,
+        "trending_now": trending,
+        "styling_advice": ai_advice,
+        "ai_powered": ai_err is None,
+    }

@@ -207,9 +207,182 @@ def init_db():
                 status TEXT,
                 details TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                role TEXT NOT NULL,
+                login_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                last_seen_at TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE TABLE IF NOT EXISTS stock_movements (
+                movement_id TEXT PRIMARY KEY,
+                dealer_id TEXT NOT NULL,
+                product_id TEXT NOT NULL,
+                delta INTEGER NOT NULL,
+                stock_before INTEGER NOT NULL,
+                stock_after INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                reference_id TEXT,
+                actor TEXT,
+                created_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
             """
         )
     return {"success": True, "db_path": str(SQLITE_DB_PATH)}
+
+
+def sync_products_to_db(products):
+    """Synchronize the product list into SQLite products table transactionally."""
+    init_db()
+    now = datetime.now().isoformat()
+    prods = products if isinstance(products, list) else []
+    ids = [str(p.get("id", "")) for p in prods if p.get("id")]
+    with _get_sqlite_conn() as conn:
+        for p in prods:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO products (id, name, category, price, stock, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    p.get("id", ""),
+                    p.get("name", ""),
+                    p.get("category", ""),
+                    float(p.get("price", 0) or 0),
+                    int(p.get("stock", 0) or 0),
+                    json.dumps(p, ensure_ascii=False),
+                    now,
+                ),
+            )
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(f"DELETE FROM products WHERE id NOT IN ({placeholders})", ids)
+        else:
+            conn.execute("DELETE FROM products")
+
+
+def sync_order_to_db(order):
+    """Upsert a single order record into SQLite orders table."""
+    if not isinstance(order, dict) or not order.get("order_id"):
+        return
+    init_db()
+    with _get_sqlite_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO orders (order_id, customer_phone, status, payment_method, payment_status, total_price, order_date, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                order.get("order_id", ""),
+                order.get("phone", ""),
+                order.get("status", "Confirmed"),
+                order.get("payment_method", "COD"),
+                order.get("payment_status", "Cash on Delivery"),
+                float(order.get("total_price", 0) or 0),
+                order.get("order_date", ""),
+                json.dumps(order, ensure_ascii=False),
+            ),
+        )
+
+
+def sync_orders_to_db(orders):
+    """Synchronize a full order list into SQLite orders table."""
+    init_db()
+    ords = orders if isinstance(orders, list) else []
+    with _get_sqlite_conn() as conn:
+        for o in ords:
+            if not isinstance(o, dict) or not o.get("order_id"):
+                continue
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO orders (order_id, customer_phone, status, payment_method, payment_status, total_price, order_date, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    o.get("order_id", ""),
+                    o.get("phone", ""),
+                    o.get("status", "Confirmed"),
+                    o.get("payment_method", "COD"),
+                    o.get("payment_status", "Cash on Delivery"),
+                    float(o.get("total_price", 0) or 0),
+                    o.get("order_date", ""),
+                    json.dumps(o, ensure_ascii=False),
+                ),
+            )
+
+
+def sync_customer_to_db(customer_id, profile):
+    """Upsert a single customer profile into SQLite customers table."""
+    if not customer_id or not isinstance(profile, dict):
+        return
+    init_db()
+    now = datetime.now().isoformat()
+    with _get_sqlite_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO customers (customer_id, payload_json, updated_at)
+            VALUES (?, ?, ?)
+            """,
+            (str(customer_id), json.dumps(profile, ensure_ascii=False), profile.get("last_updated", now)),
+        )
+
+
+def sync_return_to_db(ret):
+    """Upsert a return/exchange RMA record into SQLite returns_requests table."""
+    if not isinstance(ret, dict) or not ret.get("return_id"):
+        return
+    init_db()
+    with _get_sqlite_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO returns_requests (return_id, dealer_id, order_id, customer_id, status, refund_status, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ret.get("return_id", ""),
+                ret.get("dealer_id", "tathva_default"),
+                ret.get("order_id", ""),
+                ret.get("customer_id", ""),
+                ret.get("status", "Requested"),
+                ret.get("refund_status", ""),
+                json.dumps(ret, ensure_ascii=False),
+            ),
+        )
+
+
+def sync_stock_movement_to_db(movement):
+    """Insert a stock movement ledger record into SQLite stock_movements table."""
+    if not isinstance(movement, dict) or not movement.get("movement_id"):
+        return
+    init_db()
+    with _get_sqlite_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO stock_movements
+            (movement_id, dealer_id, product_id, delta, stock_before, stock_after, reason, reference_id, actor, created_at, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                movement.get("movement_id", ""),
+                movement.get("dealer_id", "tathva_default"),
+                movement.get("product_id", ""),
+                int(movement.get("delta", 0) or 0),
+                int(movement.get("stock_before", 0) or 0),
+                int(movement.get("stock_after", 0) or 0),
+                movement.get("reason", ""),
+                movement.get("reference_id", ""),
+                movement.get("actor", ""),
+                movement.get("created_at", datetime.now().isoformat()),
+                json.dumps(movement, ensure_ascii=False),
+            ),
+        )
 
 
 def migrate_json_to_db():
@@ -386,6 +559,34 @@ def migrate_json_to_db():
                     )
                     counts["whatsapp_logs"] += 1
 
+        sm_file = BASE_DIR / "data" / "stock_movements.json"
+        if sm_file.exists():
+            with open(sm_file, "r", encoding="utf-8") as f:
+                sm_data = json.load(f)
+            if isinstance(sm_data, list):
+                for m in sm_data:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO stock_movements
+                        (movement_id, dealer_id, product_id, delta, stock_before, stock_after, reason, reference_id, actor, created_at, payload_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            m.get("movement_id", ""),
+                            m.get("dealer_id", "tathva_default"),
+                            m.get("product_id", ""),
+                            int(m.get("delta", 0) or 0),
+                            int(m.get("stock_before", 0) or 0),
+                            int(m.get("stock_after", 0) or 0),
+                            m.get("reason", ""),
+                            m.get("reference_id", ""),
+                            m.get("actor", ""),
+                            m.get("created_at", now),
+                            json.dumps(m, ensure_ascii=False),
+                        ),
+                    )
+                    counts["stock_movements"] = counts.get("stock_movements", 0) + 1
+
     return {"success": True, "migrated_counts": counts, "db_path": str(SQLITE_DB_PATH)}
 
 
@@ -403,7 +604,7 @@ def insert_audit_row(timestamp, actor, role, action, target_id="", status="succe
 
 def get_db_table_counts():
     init_db()
-    tables = ("products", "orders", "customers", "offers", "coupons", "coupon_redemptions", "inventory_alerts", "product_reviews", "loyalty_accounts", "loyalty_transactions", "abandoned_cart_logs", "returns_requests", "whatsapp_logs", "enquiries", "quotations", "onboarding", "audit_logs")
+    tables = ("products", "orders", "customers", "offers", "coupons", "coupon_redemptions", "inventory_alerts", "product_reviews", "loyalty_accounts", "loyalty_transactions", "abandoned_cart_logs", "returns_requests", "whatsapp_logs", "stock_movements", "enquiries", "quotations", "onboarding", "audit_logs")
     counts = {}
     with _get_sqlite_conn() as conn:
         for t in tables:

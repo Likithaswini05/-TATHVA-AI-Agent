@@ -1,8 +1,8 @@
-import json
-import os
 import re
 from pathlib import Path
 
+from tools.db_store import sync_products_to_db
+from tools.file_utils import atomic_write_json, locked_read_json
 from tools.product_schema import effective_price, normalize_product
 
 PRODUCT_FILE = (
@@ -68,10 +68,15 @@ TELUGU_SYNONYMS = {
 }
 
 
-def load_products(include_drafts=False):
-    with open(PRODUCT_FILE, "r", encoding="utf-8") as file:
-        raw = json.load(file)
-    normalized = [normalize_product(item) for item in raw]
+def load_products(include_drafts=False, dealer_id=None):
+    raw = locked_read_json(PRODUCT_FILE, [])
+    normalized = [normalize_product(item) for item in raw if isinstance(item, dict)]
+    if dealer_id:
+        target_did = str(dealer_id).strip().lower()
+        normalized = [
+            p for p in normalized
+            if (str(p.get("dealer_id") or "tathva_default").strip().lower() == target_did)
+        ]
     if include_drafts:
         return normalized
     return [
@@ -81,20 +86,20 @@ def load_products(include_drafts=False):
 
 
 def save_products(products):
-    """Safely write product catalogue using atomic temp-file replacement."""
-    PRODUCT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    normalized = [normalize_product(item) for item in products]
-    tmp_path = PRODUCT_FILE.with_suffix(".json.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as file:
-        json.dump(normalized, file, indent=4, ensure_ascii=False)
-    os.replace(tmp_path, PRODUCT_FILE)
+    """Safely write product catalogue using locked atomic replacement and SQLite sync."""
+    normalized = [normalize_product(item) for item in (products or [])]
+    atomic_write_json(PRODUCT_FILE, normalized, indent=4, ensure_ascii=False)
+    try:
+        sync_products_to_db(normalized)
+    except Exception:
+        pass
 
 
-def get_product_by_identifier(identifier):
+def get_product_by_identifier(identifier, dealer_id=None):
     if not identifier:
         return None
     target = str(identifier).strip().lower()
-    for p in load_products(include_drafts=True):
+    for p in load_products(include_drafts=True, dealer_id=dealer_id):
         if p.get("id", "").lower() == target or p.get("name", "").lower() == target:
             return p
     return None

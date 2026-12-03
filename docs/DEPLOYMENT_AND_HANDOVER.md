@@ -18,9 +18,21 @@ Required/optional `.env` keys:
 - `TATHVA_UPI_ID`: Optional merchant UPI ID displayed during Direct UPI Checkout.
 - `TATHVA_ADMIN_USERNAME` & `TATHVA_ADMIN_PASSWORD`: Optional env-configured Admin login (or create salted PBKDF2 admin on first boot of `admin_app.py`).
 - `TATHVA_OWNER_USERNAME` & `TATHVA_OWNER_PASSWORD`: Optional env-configured Owner login (or create salted PBKDF2 owner on first boot of `owner_app.py`).
+- `TATHVA_ADMIN_SESSION_TTL_MINUTES` / `TATHVA_OWNER_SESSION_TTL_MINUTES` / `TATHVA_CUSTOMER_SESSION_TTL_MINUTES`: Optional session expiration overrides (defaults: 720, 480, 480 minutes).
+- `WHATSAPP_PHONE_NUMBER_ID` & `WHATSAPP_ACCESS_TOKEN` (and optional `WHATSAPP_API_VERSION`): Required for live Meta WhatsApp Cloud API messaging and WhatsApp OTP delivery.
+- `TATHVA_OTP_WEBHOOK_URL` & `TATHVA_OTP_WEBHOOK_TOKEN`: Optional custom SMS/OTP delivery webhook.
+- `TATHVA_DEV_AUTH_MODE`: Set to `1` **ONLY in local development** to preview customer OTPs locally when no SMS/WhatsApp provider is configured. Leave unset or `0` in production (fails closed).
 - `DATABASE_URL`: Optional PostgreSQL connection string for production (`postgresql://user:pass@host:5432/tathva`). Local deployments use SQLite (`data/tathva.db`) + JSON storage.
 - `GOOGLE_SCRIPT_URL` & `GOOGLE_SHEETS_TOKEN`: Optional Google Apps Script order sync.
 - `GEMINI_API_KEY` / `OPENAI_IMAGE_API_KEY`: Optional if integrating live Virtual Try-On image generation.
+
+### Staff RBAC Roles (`admin_app.py`)
+- `super_admin`, `store_owner`, `catalogue_manager`, `order_manager`, `dispatcher`, `payment_verifier`, `customer_support`, `read_only_staff` (plus legacy aliases `store_manager`, `order_dispatcher`, `finance_billing`, `catalogue_editor`).
+- Permissions are enforced on every backend tool as well as in the Admin UI.
+
+### GST Billing Setup (`admin_app.py` -> Business Settings)
+- Configure `Legal Business Name`, `GST Registered Boutique` toggle, 15-character `GSTIN` (never fabricated when unregistered), `Store Origin State`, `GST State Code`, and `Invoice Prefix`.
+- Configure per-product `HSN Code`, `GST Rate (%)`, and `Tax Classification` (`Taxable`, `Exempt`, `Nil Rated`, `Zero Rated`) under *Edit Full Specs & Verify*.
 
 ---
 

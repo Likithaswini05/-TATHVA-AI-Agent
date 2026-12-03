@@ -21,6 +21,7 @@ memory/customer_auth.json
 memory/sessions.json
 memory/return_images/
 memory/backups/
+memory/TATHVA-AI-Agent/
 data/tathva.db
 data/orders.json
 data/cart.json
@@ -33,8 +34,10 @@ data/whatsapp_logs.json
 data/inventory_alerts.json
 data/reviews.json
 data/stock_movements.json
+data/invoice_sequences.json
 data/business_settings.json
 data/TATHVA_Orders.csv
+.pytest_cache/
 *.tmp
 *.lock
 
