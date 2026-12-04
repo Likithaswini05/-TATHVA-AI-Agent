@@ -66,7 +66,12 @@ from tools.returns_tool import (
 from tools.reviews_tool import admin_list_reviews, admin_moderate_review
 from tools.trend_advisor_tool import admin_get_fashion_trend_report, compute_demand_forecast
 from tools.whatsapp_tool import admin_get_whatsapp_overview, admin_send_whatsapp_message
-from tools.product_schema import STANDARD_IMAGE_VIEWS, get_product_completeness
+from tools.product_schema import (
+    CANONICAL_CATEGORIES,
+    CATEGORY_SUBCATEGORIES,
+    STANDARD_IMAGE_VIEWS,
+    get_product_completeness,
+)
 from tools.product_tool import load_products
 from tools.style_studio_tool import BASE_DIR
 
@@ -254,10 +259,12 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
             summary_rows = [
                 {
                     "ID": p.get("id", ""),
+                    "SKU": (p.get("basic") or {}).get("sku", ""),
                     "Product Name": p.get("name", ""),
                     "Category": p.get("category", ""),
                     "Price": money_fn(p.get("price", 0)),
                     "Stock": int(p.get("stock", 0) or 0),
+                    "Status": (p.get("basic") or {}).get("status", "Active"),
                     "Verified": "Yes" if (p.get("verification") or {}).get("seller_verified") else "No",
                     "Completeness": f"{get_product_completeness(p)['percent']}%",
                 }
@@ -268,15 +275,42 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
             st.info("No products in catalogue yet.")
 
         st.caption(f"Active consultation requests: {len(cons_snap)}")
-        for p in products:
+        ov_c1, ov_c2 = st.columns([2, 1])
+        with ov_c1:
+            ov_search = st.text_input("🔎 Search Catalogue by Product Name or SKU", placeholder="e.g., Silk Saree or TATH-SAR-PUR-001", key="adm_ov_search").strip().lower()
+        with ov_c2:
+            ov_cats = ["All"] + sorted(set(CANONICAL_CATEGORIES) | {p.get("category", "") for p in products if p.get("category")})
+            ov_cat_sel = st.selectbox("Filter by Category", ov_cats, key="adm_ov_cat")
+
+        filtered_admin_products = [
+            p for p in products
+            if (ov_cat_sel == "All" or p.get("category", "") == ov_cat_sel)
+            and (
+                not ov_search
+                or ov_search in str(p.get("name", "")).lower()
+                or ov_search in str((p.get("basic") or {}).get("sku", "")).lower()
+                or ov_search in str(p.get("id", "")).lower()
+            )
+        ]
+        st.caption(f"Showing {len(filtered_admin_products)} of {len(products)} product(s)")
+        for p in filtered_admin_products:
             comp = get_product_completeness(p)
             pid = p["id"]
+            p_sku = (p.get("basic") or {}).get("sku", pid)
+            p_status = (p.get("basic") or {}).get("status", "Active")
             with st.container(border=True):
-                c1, c2, c3 = st.columns([2.2, 1.5, 1.3])
+                c0, c1, c2, c3 = st.columns([0.8, 2.0, 1.4, 1.2])
+                with c0:
+                    p_imgs = [im for im in (p.get("images") or []) if im.get("path") and (BASE_DIR / im["path"]).resolve().exists()]
+                    if p_imgs:
+                        st.image(str((BASE_DIR / p_imgs[0]["path"]).resolve()), use_container_width=True)
+                    else:
+                        st.caption("No photo")
                 with c1:
-                    st.markdown(f"### {p['name']} (`{pid}`)")
+                    st.markdown(f"### {p['name']} (`{pid}` · SKU: `{p_sku}`)")
                     st.caption(
-                        f"Category: {p.get('category')} · Status: {p.get('basic', {}).get('status', 'Active')} · "
+                        f"Category: {p.get('category')} / {(p.get('basic') or {}).get('subcategory') or '—'} · "
+                        f"Status: {p_status} · "
                         f"Verified: {'Yes ✅' if p.get('verification', {}).get('seller_verified') else 'No'}"
                     )
                     st.progress(comp["percent"] / 100.0, text=f"Completeness: {comp['percent']}% ({comp['completed_count']}/{comp['total_checks']})")
@@ -288,8 +322,14 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                     new_price = st.number_input("Price (₹)", min_value=1.0, value=float(p.get("price", 100)), step=100.0, key=f"adm_qp_{pid}")
                     new_stock = st.number_input("Stock", min_value=0, value=int(p.get("stock", 0)), step=1, key=f"adm_qs_{pid}")
                     new_thr = st.number_input("Low-Stock Alert Threshold", min_value=0, value=int(p.get("low_stock_threshold", 3)), step=1, key=f"adm_qt_{pid}")
-                    if st.button("💾 Save Price/Stock", key=f"adm_qsave_{pid}", type="primary", use_container_width=True):
-                        r = admin_update_product(auth_session, pid, {"price": new_price, "stock": int(new_stock), "low_stock_threshold": int(new_thr)})
+                    status_opts = ["Active", "Out of Stock", "Draft"]
+                    new_stat = st.selectbox("Status", status_opts, index=status_opts.index(p_status) if p_status in status_opts else 0, key=f"adm_qst_{pid}")
+                    if st.button("💾 Save Price/Stock/Status", key=f"adm_qsave_{pid}", type="primary", use_container_width=True):
+                        r = admin_update_product(
+                            auth_session,
+                            pid,
+                            {"price": new_price, "stock": int(new_stock), "low_stock_threshold": int(new_thr), "basic": {"status": new_stat}},
+                        )
                         if show_result_fn(r, "Updated!"):
                             st.rerun()
                 with c3:
@@ -304,40 +344,112 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
     # ========================================================
     with tab_add:
         st.subheader("Add New TATHVA Product")
+        add_cat_opts = list(dict.fromkeys(CANONICAL_CATEGORIES + categories_existing)) + ["Custom..."]
+        cat_choice = st.selectbox("Category *", add_cat_opts, key="adm_add_cat_sel")
+        custom_cat = st.text_input("Custom Category Name (if Custom selected)", key="adm_add_custom_cat") if cat_choice == "Custom..." else ""
+        sub_presets = CATEGORY_SUBCATEGORIES.get(cat_choice, [])
+        subcat_input = st.selectbox("Subcategory Preset", sub_presets + ["Custom..."], key="adm_add_sub_sel") if sub_presets else "Custom..."
+        custom_subcat = st.text_input("Subcategory *", value="" if subcat_input == "Custom..." else subcat_input, key="adm_add_sub_txt")
+
         with st.form("admin_add_product_form"):
-            a1, a2 = st.columns(2)
+            a1, a2, a3 = st.columns(3)
             with a1:
                 add_name = st.text_input("Product Name *")
-                cat_choice = st.selectbox("Existing Category", categories_existing + ["Custom..."])
-                custom_cat = st.text_input("Custom Category Name (if Custom selected)")
+                add_sku = st.text_input("Unique SKU *", placeholder="e.g., TATH-SAR-PUR-001")
+                add_brand = st.text_input("Brand", value="TATHVA Couture")
                 add_color = st.text_input("Primary Colour *")
-                add_sizes = st.text_input("Sizes (comma-separated) *", value="S, M, L, XL")
+                add_sec_color = st.text_input("Secondary Colour (optional)")
+                add_sizes = st.text_input("Sizes (comma-separated) *", value="Free Size" if "saree" in cat_choice.lower() else "S, M, L, XL")
             with a2:
-                add_price = st.number_input("Price (₹) *", min_value=1.0, value=2500.0, step=100.0)
+                add_price = st.number_input("Selling Price (₹) *", min_value=1.0, value=2500.0, step=100.0)
+                add_orig_price = st.number_input("Original Price / MRP (₹, optional)", min_value=0.0, value=0.0, step=100.0)
                 add_stock = st.number_input("Initial Stock *", min_value=0, value=10, step=1)
-                add_sku = st.text_input("SKU (optional)")
-                add_status = st.selectbox("Status", ["Active", "Out of Stock", "Draft"])
+                add_thr = st.number_input("Low Stock Threshold", min_value=0, value=3, step=1)
+                add_status = st.selectbox("Product Status", ["Active", "Out of Stock", "Draft"])
+                add_fabric = st.text_input("Fabric Type", placeholder="e.g., Art Silk Blend (Sample)")
+            with a3:
+                add_length = st.text_input("Length / Primary Measurement", placeholder="e.g., Saree 5.5m / Dress 52 in")
+                add_work = st.text_input("Work / Embroidery Type", placeholder="e.g., Zari Weaving / Thread Embroidery")
+                add_pattern = st.text_input("Pattern", placeholder="e.g., Floral Print / Woven Border")
+                add_fit = st.text_input("Fit / Silhouette", placeholder="e.g., Flared Anarkali / Regular Fit")
+                add_occasion = st.text_input("Occasions (comma-separated)", placeholder="e.g., Wedding, Festive")
+                add_care = st.text_input("Wash Care", placeholder="e.g., Dry clean only / Gentle hand wash")
             add_desc = st.text_area("Product Description *")
-            add_pkg = st.text_input("Package Contents (e.g., Saree with unstitched blouse piece)")
+            add_pkg = st.text_input("Package Contents *", placeholder="e.g., Saree with unstitched blouse piece")
+            add_tags = st.text_input("Product Tags (comma-separated)", placeholder="e.g., saree, festive, purple")
+
+            im1, im2 = st.columns(2)
+            with im1:
+                add_main_img = st.file_uploader("Main Product Image (PNG, JPG, JPEG, WEBP)", type=["png", "jpg", "jpeg", "webp"], key="adm_add_main_img")
+            with im2:
+                add_extra_imgs = st.file_uploader("Additional Product Images", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, key="adm_add_extra_imgs")
+
+            if add_main_img is not None or add_extra_imgs:
+                with st.expander("👁️ Preview Uploaded Images & Details Before Saving", expanded=True):
+                    if add_main_img is not None:
+                        st.image(add_main_img.getvalue(), caption=f"Main: {add_main_img.name}", width=200)
+                    for ex_im in (add_extra_imgs or []):
+                        st.image(ex_im.getvalue(), caption=f"Additional: {ex_im.name}", width=160)
+                    st.caption(f"Draft Preview: **{add_name or 'Untitled'}** | SKU: `{add_sku or 'Auto'}` | Category: `{custom_cat.strip() or cat_choice}` | ₹{add_price:,.0f}")
+
             submitted = st.form_submit_button("➕ Create Product", use_container_width=True)
 
         if submitted:
             final_cat = custom_cat.strip() if cat_choice == "Custom..." else cat_choice
+            final_sub = custom_subcat.strip() or (subcat_input if subcat_input != "Custom..." else "")
             sizes_list = [s.strip() for s in add_sizes.split(",") if s.strip()]
+            col_vars = [c for c in (add_color.strip(), add_sec_color.strip()) if c]
+            disc_calc = (
+                round(((add_orig_price - add_price) / add_orig_price) * 100.0, 1)
+                if add_orig_price > add_price > 0
+                else 0.0
+            )
+            meas_payload = {}
+            if add_length.strip():
+                if "saree" in final_cat.lower():
+                    meas_payload["saree_length"] = add_length.strip()
+                elif "kurti" in final_cat.lower():
+                    meas_payload["kurti_length"] = add_length.strip()
+                else:
+                    meas_payload["total_length"] = add_length.strip()
             payload = {
                 "name": add_name,
                 "category": final_cat,
                 "color": add_color,
                 "sizes": sizes_list,
                 "price": add_price,
+                "original_price": add_orig_price if add_orig_price > add_price else 0,
                 "stock": int(add_stock),
+                "low_stock_threshold": int(add_thr),
                 "description": add_desc,
                 "package_contents": add_pkg,
-                "basic": {"sku": add_sku, "status": add_status, "color_variations": [add_color] if add_color else []},
+                "tags": [t.strip() for t in add_tags.split(",") if t.strip()],
+                "basic": {
+                    "sku": add_sku.strip(),
+                    "subcategory": final_sub,
+                    "brand_designer": add_brand.strip() or "TATHVA Couture",
+                    "status": add_status,
+                    "discount_percent": disc_calc,
+                    "color_variations": col_vars,
+                    "pattern": add_pattern.strip(),
+                    "occasion": [o.strip() for o in add_occasion.split(",") if o.strip()],
+                },
+                "fabric": {"fabric_name": add_fabric.strip()},
+                "measurements": meas_payload,
+                "design": {"fit": add_fit.strip(), "embroidery": add_work.strip()},
+                "care": {"washing_method": add_care.strip()},
             }
-            res = admin_add_product(auth_session, payload)
-            if show_result_fn(res, "Product created!"):
-                st.rerun()
+            if not add_sku.strip() or not add_desc.strip():
+                st.error("Unique SKU and Product Description are required.")
+            else:
+                res = admin_add_product(auth_session, payload)
+                if show_result_fn(res, "Product created!"):
+                    created_pid = res["product"]["id"]
+                    if add_main_img is not None:
+                        admin_upload_product_image(auth_session, created_pid, add_main_img.getvalue(), add_main_img.name, view_label="Front view")
+                    for ex_im in (add_extra_imgs or []):
+                        admin_upload_product_image(auth_session, created_pid, ex_im.getvalue(), ex_im.name, view_label="Additional detail")
+                    st.rerun()
 
     # ========================================================
     # TAB 3: EDIT FULL SPECIFICATIONS & VERIFY
@@ -374,12 +486,14 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                     e_sizes = st.text_input("Sizes (comma-separated)", value=", ".join(prod.get("sizes", [])))
                     e_pattern = st.text_input("Pattern", value=basic.get("pattern", ""))
                 with b3:
-                    e_price = st.number_input("Price (₹)", min_value=1.0, value=float(prod.get("price", 1)), step=50.0)
+                    e_price = st.number_input("Selling Price (₹)", min_value=1.0, value=float(prod.get("price", 1)), step=50.0)
+                    e_orig_price = st.number_input("Original Price / MRP (₹)", min_value=0.0, value=float(prod.get("original_price", 0) or 0), step=50.0)
                     e_disc = st.number_input("Discount %", min_value=0.0, max_value=95.0, value=float(basic.get("discount_percent", 0)), step=1.0)
                     e_stock = st.number_input("Stock", min_value=0, value=int(prod.get("stock", 0)), step=1)
                     e_sku = st.text_input("SKU", value=basic.get("sku", ""))
                 e_occ = st.text_input("Occasions (comma-separated)", value=", ".join(basic.get("occasion", [])))
                 e_season = st.text_input("Season", value=basic.get("season", ""))
+                e_tags = st.text_input("Product Tags (comma-separated)", value=", ".join(prod.get("tags") or basic.get("tags") or []))
                 tx1, tx2, tx3 = st.columns(3)
                 with tx1:
                     e_hsn = st.text_input("HSN Code", value=str(prod.get("hsn_code", "6204")))
@@ -414,31 +528,82 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                     f_inner = st.text_input("Inner Fabric", value=fab.get("inner_fabric", ""))
 
                 st.markdown("#### C. Measurements (Enter with units or inches)")
-                m1, m2, m3 = st.columns(3)
-                with m1:
-                    m_saree_l = st.text_input("Saree Length", value=str(meas.get("saree_length", "")))
-                    m_saree_w = st.text_input("Saree Width", value=str(meas.get("saree_width", "")))
-                    m_blouse_inc = st.text_input("Blouse-Piece Availability", value=str(meas.get("blouse_piece_included", "")))
-                    m_blouse_len = st.text_input("Blouse-Piece Length", value=str(meas.get("blouse_piece_length", "")))
-                    m_border = st.text_input("Border Dimensions", value=str(meas.get("border_dimensions", "")))
-                with m2:
-                    m_tot_len = st.text_input("Dress Total Length", value=str(meas.get("total_length", "")))
-                    m_chest = st.text_input("Chest / Bust", value=str(meas.get("chest_bust") or meas.get("chest") or ""))
-                    m_waist = st.text_input("Waist", value=str(meas.get("waist", "")))
-                    m_hip = st.text_input("Hip", value=str(meas.get("hip", "")))
-                    m_shoul = st.text_input("Shoulder", value=str(meas.get("shoulder", "")))
-                    m_sleeve = st.text_input("Sleeve Length", value=str(meas.get("sleeve_length") or meas.get("sleeve") or ""))
-                    m_neck_d = st.text_input("Neck Depth", value=str(meas.get("neck_depth", "")))
-                    m_flare = st.text_input("Flare Measurement", value=str(meas.get("flare", "")))
-                with m3:
-                    m_kurti_len = st.text_input("Kurti Length", value=str(meas.get("kurti_length", "")))
-                    m_bot_len = st.text_input("Bottom Length (if included)", value=str(meas.get("bottom_length", "")))
-                    m_leh_len = st.text_input("Lehenga Length", value=str(meas.get("lehenga_length", "")))
-                    m_waist_rng = st.text_input("Lehenga Waist Range", value=str(meas.get("waist_range", "")))
-                    m_dup_len = st.text_input("Dupatta Length", value=str(meas.get("dupatta_length", "")))
-                    m_dup_wid = st.text_input("Dupatta Width", value=str(meas.get("dupatta_width", "")))
-                    m_blouse_m = st.text_input("Lehenga Blouse Measurements", value=str(meas.get("blouse_measurements", "")))
-                    m_cancan = st.text_input("Can-Can Availability", value=str(meas.get("cancan_available", "")))
+                m_saree_l = str(meas.get("saree_length", ""))
+                m_saree_w = str(meas.get("saree_width", ""))
+                m_blouse_inc = str(meas.get("blouse_piece_included", ""))
+                m_blouse_len = str(meas.get("blouse_piece_length", ""))
+                m_border = str(meas.get("border_dimensions", ""))
+                m_tot_len = str(meas.get("total_length", ""))
+                m_chest = str(meas.get("chest_bust") or meas.get("chest") or "")
+                m_waist = str(meas.get("waist", ""))
+                m_hip = str(meas.get("hip", ""))
+                m_shoul = str(meas.get("shoulder", ""))
+                m_sleeve = str(meas.get("sleeve_length") or meas.get("sleeve") or "")
+                m_neck_d = str(meas.get("neck_depth", ""))
+                m_flare = str(meas.get("flare", ""))
+                m_kurti_len = str(meas.get("kurti_length", ""))
+                m_bot_len = str(meas.get("bottom_length", ""))
+                m_leh_len = str(meas.get("lehenga_length", ""))
+                m_waist_rng = str(meas.get("waist_range", ""))
+                m_dup_len = str(meas.get("dupatta_length", ""))
+                m_dup_wid = str(meas.get("dupatta_width", ""))
+                m_blouse_m = str(meas.get("blouse_measurements", ""))
+                m_cancan = str(meas.get("cancan_available", ""))
+
+                cat_edit_l = str(prod.get("category") or "").lower()
+                m1, m2 = st.columns(2)
+                if "saree" in cat_edit_l:
+                    with m1:
+                        m_saree_l = st.text_input("Saree Length", value=m_saree_l)
+                        m_saree_w = st.text_input("Saree Width", value=m_saree_w)
+                        m_border = st.text_input("Border Dimensions", value=m_border)
+                    with m2:
+                        m_blouse_inc = st.text_input("Blouse-Piece Availability", value=m_blouse_inc)
+                        m_blouse_len = st.text_input("Blouse-Piece Length", value=m_blouse_len)
+                elif "kurti" in cat_edit_l:
+                    with m1:
+                        m_kurti_len = st.text_input("Kurti Length", value=m_kurti_len)
+                        m_chest = st.text_input("Chest / Bust", value=m_chest)
+                        m_waist = st.text_input("Waist", value=m_waist)
+                    with m2:
+                        m_hip = st.text_input("Hip", value=m_hip)
+                        m_shoul = st.text_input("Shoulder", value=m_shoul)
+                        m_sleeve = st.text_input("Sleeve Length", value=m_sleeve)
+                        m_bot_len = st.text_input("Bottom Length (if included)", value=m_bot_len)
+                elif "suit" in cat_edit_l:
+                    with m1:
+                        m_kurti_len = st.text_input("Kurta Length", value=m_kurti_len)
+                        m_chest = st.text_input("Chest / Bust", value=m_chest)
+                        m_waist = st.text_input("Waist", value=m_waist)
+                        m_hip = st.text_input("Hip", value=m_hip)
+                        m_shoul = st.text_input("Shoulder", value=m_shoul)
+                    with m2:
+                        m_sleeve = st.text_input("Sleeve Length", value=m_sleeve)
+                        m_bot_len = st.text_input("Bottom Length", value=m_bot_len)
+                        m_dup_len = st.text_input("Dupatta Length", value=m_dup_len)
+                        m_dup_wid = st.text_input("Dupatta Width", value=m_dup_wid)
+                elif "lehenga" in cat_edit_l:
+                    with m1:
+                        m_leh_len = st.text_input("Lehenga Length", value=m_leh_len)
+                        m_waist_rng = st.text_input("Lehenga Waist Range", value=m_waist_rng)
+                        m_flare = st.text_input("Flare Measurement", value=m_flare)
+                        m_cancan = st.text_input("Can-Can Availability", value=m_cancan)
+                    with m2:
+                        m_dup_len = st.text_input("Dupatta Length", value=m_dup_len)
+                        m_dup_wid = st.text_input("Dupatta Width", value=m_dup_wid)
+                        m_blouse_m = st.text_input("Lehenga Blouse Measurements", value=m_blouse_m)
+                else:
+                    with m1:
+                        m_tot_len = st.text_input("Dress / Gown Total Length", value=m_tot_len)
+                        m_chest = st.text_input("Chest / Bust", value=m_chest)
+                        m_waist = st.text_input("Waist", value=m_waist)
+                        m_hip = st.text_input("Hip", value=m_hip)
+                    with m2:
+                        m_shoul = st.text_input("Shoulder", value=m_shoul)
+                        m_sleeve = st.text_input("Sleeve Length", value=m_sleeve)
+                        m_neck_d = st.text_input("Neck Depth", value=m_neck_d)
+                        m_flare = st.text_input("Flare Measurement", value=m_flare)
+                        m_dup_len = st.text_input("Dupatta Length (if included)", value=m_dup_len)
 
                 st.markdown("#### D. Stitching, Design & Package Contents")
                 d1, d2, d3 = st.columns(3)
@@ -492,6 +657,8 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                     "color": e_col.strip(),
                     "sizes": [s.strip() for s in e_sizes.split(",") if s.strip()],
                     "price": e_price,
+                    "original_price": e_orig_price,
+                    "tags": [t.strip() for t in e_tags.split(",") if t.strip()],
                     "stock": int(e_stock),
                     "hsn_code": e_hsn.strip() or "6204",
                     "gst_rate": float(e_gst_rate),
@@ -508,6 +675,8 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
                         "occasion": [o.strip() for o in e_occ.split(",") if o.strip()],
                         "season": e_season.strip(),
                         "discount_percent": e_disc,
+                        "original_price": e_orig_price,
+                        "tags": [t.strip() for t in e_tags.split(",") if t.strip()],
                         "sku": e_sku.strip(),
                         "status": e_status,
                     },
@@ -602,10 +771,25 @@ def render_admin_dashboard_page(*, money_fn, colour_swatch_fn, show_result_fn):
         if not products:
             st.info("Add a product first.")
         else:
+            pending_img_prods = [p for p in products if not (p.get("images") or [])]
+            if pending_img_prods:
+                pending_labels = ", ".join(
+                    f"`{p['id']}` ({(p.get('basic') or {}).get('sku', p['id'])} — {p['name']})"
+                    for p in pending_img_prods
+                )
+                st.warning(f"📷 **Pending Product Photos ({len(pending_img_prods)}):** {pending_labels}")
+
             img_pid = st.selectbox(
                 "Select Product",
                 [p["id"] for p in products],
-                format_func=lambda pid: next((f"{p['id']} — {p['name']}" for p in products if p["id"] == pid), pid),
+                format_func=lambda pid: next(
+                    (
+                        f"{p['id']} ({(p.get('basic') or {}).get('sku', p['id'])}) — {p['name']} [{len(p.get('images') or [])} photo(s)]"
+                        for p in products
+                        if p["id"] == pid
+                    ),
+                    pid,
+                ),
                 key="adm_img_pid",
             )
             img_prod = next(p for p in products if p["id"] == img_pid)

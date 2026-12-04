@@ -39,7 +39,7 @@ backup_pre_master/
 # Runtime memory, auth, sessions, images & backups
 memory/
 
-# Private runtime data, PII, orders, offers & seller media (keep data/products.json & data/demo_images/)
+# Private runtime data, PII, orders, offers & seller media (keep data/products.json, data/demo_images/, & data/catalog_images/)
 data/orders.json
 data/cart.json
 data/wishlist.json

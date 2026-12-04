@@ -1,8 +1,11 @@
 import re
 import shutil
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import tools.backup_tool as backup_tool
 from tools.admin_tool import admin_get_analytics, admin_list_customers, authenticate_admin, has_admin_account, logout_admin, setup_initial_admin
 from tools.audit_tool import get_audit_logs, log_audit_event
 from tools.backup_tool import BACKUP_DIR, create_system_backup, list_backups, restore_backup
@@ -73,12 +76,28 @@ class TestTathvaCommercial(unittest.TestCase):
         log_audit_event("tester", "admin", "unit_test_event", "T001")
         self.assertTrue(any(e["action"] == "unit_test_event" for e in get_audit_logs(10)))
 
-        bak = create_system_backup("unit_test")
-        self.assertTrue(bak["success"] and bak["file_count"] > 0)
-        self.assertTrue(any(b["filename"] == bak["filename"] for b in list_backups()))
-        self.assertFalse(restore_backup(bak["filename"], confirmed=False)["success"])
-        self.assertFalse(restore_backup("../../evil.zip", confirmed=True)["success"])
-        self.assertTrue(restore_backup(bak["filename"], confirmed=True)["success"])
+        # Isolate backup/restore target from nested read-only memory/TATHVA-AI-Agent/.git packfiles
+        with tempfile.TemporaryDirectory() as td:
+            tmp_base = Path(td)
+            (tmp_base / "data").mkdir(parents=True, exist_ok=True)
+            (tmp_base / "memory").mkdir(parents=True, exist_ok=True)
+            (tmp_base / "data" / "sample.json").write_text('{"ok": true}', encoding="utf-8")
+            (tmp_base / "memory" / "audit_sample.json").write_text('[{"action": "ok"}]', encoding="utf-8")
+            tmp_backup_dir = tmp_base / "memory" / "backups"
+
+            with patch.object(backup_tool, "BASE_DIR", tmp_base), patch.object(
+                backup_tool, "BACKUP_DIR", tmp_backup_dir
+            ):
+                bak = create_system_backup("unit_test")
+                self.assertTrue(bak["success"] and bak["file_count"] == 2)
+                self.assertTrue(any(b["filename"] == bak["filename"] for b in list_backups()))
+                self.assertFalse(restore_backup(bak["filename"], confirmed=False)["success"])
+                self.assertFalse(restore_backup("../../evil.zip", confirmed=True)["success"])
+
+                # Overwrite a file cleanly, then verify restore_backup restores original contents
+                (tmp_base / "data" / "sample.json").write_text('{"ok": false}', encoding="utf-8")
+                self.assertTrue(restore_backup(bak["filename"], confirmed=True)["success"])
+                self.assertEqual((tmp_base / "data" / "sample.json").read_text(encoding="utf-8"), '{"ok": true}')
 
     def test_business_config_and_admin_analytics(self):
         cfg_res = save_business_config({"business_name": "TATHVA Heritage", "contact_phone": "9876543210"})

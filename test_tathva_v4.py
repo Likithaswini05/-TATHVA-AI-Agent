@@ -1,10 +1,17 @@
 import io
 import json
+import os
 import shutil
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from PIL import Image
 
+import tools.admin_tool as admin_tool
+import tools.db_store as db_store
+import tools.order_tool as order_tool
+from tools.product_schema import effective_price
 from tools.admin_tool import (
     admin_add_product,
     admin_list_orders,
@@ -62,11 +69,14 @@ class TestTathvaV4(unittest.TestCase):
             "data/products.json",
             "data/orders.json",
             "data/cart.json",
+            "data/tathva.db",
             "memory/customer_memory.json",
             "memory/admin_auth.json",
+            "memory/audit_log.json",
         ):
             p = BASE_DIR / rel
-            self.files_to_restore[p] = p.read_text(encoding="utf-8") if p.exists() else None
+            self.files_to_restore[p] = p.read_bytes() if p.exists() else None
+        self.env_orig = {k: os.environ.pop(k, None) for k in ("TATHVA_ADMIN_USERNAME", "TATHVA_ADMIN_PASSWORD")}
         self.cust_a = "9876500001"
         self.cust_b = "9876500002"
 
@@ -76,7 +86,13 @@ class TestTathvaV4(unittest.TestCase):
                 if p.exists():
                     p.unlink()
             else:
-                p.write_text(orig, encoding="utf-8")
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(orig)
+        for k, v in self.env_orig.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         for c in (self.cust_a, self.cust_b):
             d = WARDROBE_IMG_DIR / c
             if d.exists():
@@ -85,7 +101,13 @@ class TestTathvaV4(unittest.TestCase):
     def test_multilingual_search(self):
         self.assertEqual([p["name"] for p in search_products("Naaku green kurtis chupinchu.")], ["Designer Kurti"])
         self.assertEqual([p["name"] for p in search_products("Mujhe 3500 ke neeche pink anarkali dikhao")], ["Anarkali Dress"])
-        self.assertEqual([p["name"] for p in search_products("Silk sarees under 5000")], ["Designer Silk Saree"])
+        silk_hits = search_products("Silk sarees under 5000")
+        silk_names = [p["name"] for p in silk_hits]
+        self.assertIn("Designer Silk Saree", silk_names)
+        self.assertIn("Royal Purple Silk Saree", silk_names)
+        for item in silk_hits:
+            self.assertIn("saree", item["category"].lower())
+            self.assertLessEqual(effective_price(item)[0], 5000)
 
     def test_qr_and_product_passport_verified_only(self):
         qr_bytes = generate_qr_png_bytes("TATHVA PASSPORT|ID:T001")
@@ -102,63 +124,74 @@ class TestTathvaV4(unittest.TestCase):
         self.assertFalse(admin_add_product(None, {"name": "X"})["success"])
         self.assertFalse(admin_list_orders({"role": "customer", "authenticated": True})["success"])
 
-        # Setup admin if none exists in test sandbox
-        adm_file = BASE_DIR / "memory" / "admin_auth.json"
-        if adm_file.exists():
-            adm_file.unlink()
-        if not has_admin_account():
-            self.assertTrue(setup_initial_admin("tathva_admin_test", "StrongPass123!")["success"])
-            auth = authenticate_admin("tathva_admin_test", "StrongPass123!")
-            self.assertTrue(auth["success"])
-            session = auth["session"]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            tmp_orders = td_path / "orders.json"
+            tmp_orders.write_text("[]", encoding="utf-8")
+            tmp_db = td_path / "tathva.db"
+            tmp_adm = td_path / "admin_auth.json"
+            with patch.object(order_tool, "ORDER_FILE", tmp_orders), patch.object(
+                db_store, "SQLITE_DB_PATH", tmp_db
+            ), patch.object(admin_tool, "ADMIN_AUTH_FILE", tmp_adm):
+                self.assertFalse(has_admin_account())
+                self.assertTrue(setup_initial_admin("tathva_admin_test", "StrongPass123!")["success"])
+                auth = authenticate_admin("tathva_admin_test", "StrongPass123!")
+                self.assertTrue(auth["success"])
+                session = auth["session"]
 
-            # Verify T001 origin & fabric via admin
-            v_res = admin_set_verification(
-                session,
-                "T001",
-                True,
-                {"fabric": True, "origin_authenticity": True, "care": False, "design": False},
-                origin="Kanchipuram, Tamil Nadu",
-                authenticity_note="Seller-verified festive silk batch",
-            )
-            self.assertTrue(v_res["success"])
-            pp = build_product_passport("T001")
-            self.assertEqual(pp["passport"]["origin"], "Kanchipuram, Tamil Nadu")
-            self.assertEqual(pp["passport"]["verified_care"], NOT_VERIFIED)
+                # Verify T001 origin & fabric via admin
+                v_res = admin_set_verification(
+                    session,
+                    "T001",
+                    True,
+                    {"fabric": True, "origin_authenticity": True, "care": False, "design": False},
+                    origin="Kanchipuram, Tamil Nadu",
+                    authenticity_note="Seller-verified festive silk batch",
+                )
+                self.assertTrue(v_res["success"])
+                pp = build_product_passport("T001")
+                self.assertEqual(pp["passport"]["origin"], "Kanchipuram, Tamil Nadu")
+                self.assertEqual(pp["passport"]["verified_care"], NOT_VERIFIED)
 
-            # Place UPI order -> Pending Manual Verification
-            bad_upi = save_order("Lakshmi", self.cust_a, "10", "Main Rd", "Hyderabad", "Telangana", "500034", "Designer Kurti", "M", 1, True, payment_method="UPI", upi_transaction_ref="12")
-            self.assertIn("error", bad_upi)
+                # Place UPI order -> Pending Manual Verification
+                bad_upi = save_order("Lakshmi", self.cust_a, "10", "Main Rd", "Hyderabad", "Telangana", "500034", "Designer Kurti", "M", 1, True, payment_method="UPI", upi_transaction_ref="12")
+                self.assertIn("error", bad_upi)
 
-            upi_order = save_order("Lakshmi", self.cust_a, "10", "Main Rd", "Hyderabad", "Telangana", "500034", "Designer Kurti", "M", 1, True, payment_method="UPI", upi_transaction_ref="UTR1234567890")
-            self.assertEqual(upi_order["payment_status"], "Pending Manual Verification")
-            self.assertEqual(upi_order["status"], "Awaiting Payment Verification")
+                upi_order = save_order("Lakshmi", self.cust_a, "10", "Main Rd", "Hyderabad", "Telangana", "500034", "Designer Kurti", "M", 1, True, payment_method="UPI", upi_transaction_ref="UTR1234567890")
+                self.assertEqual(upi_order["payment_status"], "Pending Manual Verification")
+                self.assertEqual(upi_order["status"], "Awaiting Payment Verification")
 
-            # Admin verifies UPI payment and dispatches
-            upd = admin_update_order(session, upi_order["order_id"], status="Confirmed", payment_status="Verified Paid (UPI)", dispatch_status="Dispatched")
-            self.assertTrue(upd["success"])
+                # Admin verifies UPI payment and dispatches
+                upd = admin_update_order(session, upi_order["order_id"], status="Confirmed", payment_status="Verified Paid (UPI)", dispatch_status="Dispatched")
+                self.assertTrue(upd["success"])
 
-            # Customer B cannot see Customer A's orders
-            self.assertEqual(get_customer_orders(self.cust_b), [])
-            self.assertEqual(len(get_customer_orders(self.cust_a)), 1)
+                # Customer B cannot see Customer A's orders
+                self.assertEqual(get_customer_orders(self.cust_b), [])
+                self.assertEqual(len(get_customer_orders(self.cust_a)), 1)
 
-            logout_admin(session)
-            self.assertFalse(admin_list_orders(session)["success"])
+                logout_admin(session)
+                self.assertFalse(admin_list_orders(session)["success"])
 
     def test_order_confirmation_and_cancellation_gate(self):
-        unconf = save_order("Test", self.cust_a, "1", "Rd", "City", "State", "500001", "Designer Kurti", "M", 1, False)
-        self.assertIn("error", unconf)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            tmp_orders = td_path / "orders.json"
+            tmp_orders.write_text("[]", encoding="utf-8")
+            tmp_db = td_path / "tathva.db"
+            with patch.object(order_tool, "ORDER_FILE", tmp_orders), patch.object(db_store, "SQLITE_DB_PATH", tmp_db):
+                unconf = save_order("Test", self.cust_a, "1", "Rd", "City", "State", "500001", "Designer Kurti", "M", 1, False)
+                self.assertIn("error", unconf)
 
-        cod_ord = save_order("Test", self.cust_a, "1", "Rd", "City", "State", "500001", "Designer Kurti", "M", 1, True, payment_method="COD")
-        self.assertEqual(cod_ord["payment_method"], "COD")
-        self.assertEqual(cod_ord["status"], "Confirmed")
+                cod_ord = save_order("Test", self.cust_a, "1", "Rd", "City", "State", "500001", "Designer Kurti", "M", 1, True, payment_method="COD")
+                self.assertEqual(cod_ord["payment_method"], "COD")
+                self.assertEqual(cod_ord["status"], "Confirmed")
 
-        no_cancel = cancel_customer_order(self.cust_a, cod_ord["order_id"], customer_confirmed=False)
-        self.assertFalse(no_cancel["success"])
-        wrong_cust = cancel_customer_order(self.cust_b, cod_ord["order_id"], customer_confirmed=True)
-        self.assertFalse(wrong_cust["success"])
-        ok_cancel = cancel_customer_order(self.cust_a, cod_ord["order_id"], customer_confirmed=True)
-        self.assertTrue(ok_cancel["success"])
+                no_cancel = cancel_customer_order(self.cust_a, cod_ord["order_id"], customer_confirmed=False)
+                self.assertFalse(no_cancel["success"])
+                wrong_cust = cancel_customer_order(self.cust_b, cod_ord["order_id"], customer_confirmed=True)
+                self.assertFalse(wrong_cust["success"])
+                ok_cancel = cancel_customer_order(self.cust_a, cod_ord["order_id"], customer_confirmed=True)
+                self.assertTrue(ok_cancel["success"])
 
     def test_companion_modules_and_isolation(self):
         # Outfit Repeat Intelligence
@@ -189,19 +222,28 @@ class TestTathvaV4(unittest.TestCase):
         # Smart Gift Surprise & Smart Decision Assistant
         gift = create_smart_gift_surprise(recipient="Sister", occasion="Birthday", budget=2000, gift_wrap="Antique Gold Keepsake Box")
         self.assertTrue(gift["success"])
-        self.assertEqual([p["name"] for p in gift["eligible_products"]], ["Designer Kurti"])
+        gift_names = [p["name"] for p in gift["eligible_products"]]
+        self.assertTrue({"Designer Kurti", "Teal Embroidered Kurti", "Pink Cotton Printed Kurti"}.issubset(set(gift_names)))
+        for g_item in gift["eligible_products"]:
+            self.assertLessEqual(effective_price(g_item)[0], 2000)
 
         comp = compare_catalogue_products(["Designer Silk Saree", "Anarkali Dress"])
         self.assertTrue(comp["success"] and len(comp["rows"]) == 2)
 
         # Unboxing & Care + Style Evolution + Isolation
-        ord_res = save_order("Test", self.cust_a, "1", "Rd", "City", "State", "500001", "Anarkali Dress", "M", 1, True)
-        unbox = get_unboxing_companion(self.cust_a, order_id=ord_res["order_id"])
-        self.assertTrue(unbox["success"])
-        self.assertFalse(unbox["care_guide"]["fabric_found"])  # must not guess Anarkali Dress fabric
-        fb = save_post_delivery_feedback(self.cust_a, ord_res["order_id"], 5, "True to Size", "Loved it")
-        self.assertTrue(fb["success"])
-        self.assertFalse(save_post_delivery_feedback(self.cust_b, ord_res["order_id"], 5, "True to Size")["success"])
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            tmp_orders = td_path / "orders.json"
+            tmp_orders.write_text("[]", encoding="utf-8")
+            tmp_db = td_path / "tathva.db"
+            with patch.object(order_tool, "ORDER_FILE", tmp_orders), patch.object(db_store, "SQLITE_DB_PATH", tmp_db):
+                ord_res = save_order("Test", self.cust_a, "1", "Rd", "City", "State", "500001", "Anarkali Dress", "M", 1, True)
+                unbox = get_unboxing_companion(self.cust_a, order_id=ord_res["order_id"])
+                self.assertTrue(unbox["success"])
+                self.assertFalse(unbox["care_guide"]["fabric_found"])  # must not guess Anarkali Dress fabric
+                fb = save_post_delivery_feedback(self.cust_a, ord_res["order_id"], 5, "True to Size", "Loved it")
+                self.assertTrue(fb["success"])
+                self.assertFalse(save_post_delivery_feedback(self.cust_b, ord_res["order_id"], 5, "True to Size")["success"])
 
         evo = save_style_evolution_profile(self.cust_a, preferred_colours="Pink, Wine", budget_min=1000, budget_max=5000)
         self.assertTrue(evo["success"])
@@ -214,19 +256,25 @@ class TestTathvaV4(unittest.TestCase):
         self.assertTrue(delete_fit_profile(self.cust_a, confirmed=True)["success"])
 
     def test_voice_agent_hinglish_and_confirmation_gate(self):
-        res_h = run_assistant_turn([], "Mujhe 2000 ke neeche kurti dikhao", customer_id=self.cust_a)
-        self.assertTrue(res_h["success"])
-        self.assertTrue(any(p["name"] == "Designer Kurti" for p in res_h["products"]))
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            tmp_orders = td_path / "orders.json"
+            tmp_orders.write_text("[]", encoding="utf-8")
+            tmp_db = td_path / "tathva.db"
+            with patch.object(order_tool, "ORDER_FILE", tmp_orders), patch.object(db_store, "SQLITE_DB_PATH", tmp_db):
+                res_h = run_assistant_turn([], "Mujhe 2000 ke neeche kurti dikhao", customer_id=self.cust_a)
+                self.assertTrue(res_h["success"])
+                self.assertTrue(any(p["name"] == "Designer Kurti" for p in res_h["products"]))
 
-        ord_res = save_order("Test", self.cust_a, "1", "Rd", "City", "State", "500001", "Designer Kurti", "M", 1, True)
-        res_cancel = run_assistant_turn([], f"Please cancel my order {ord_res['order_id']}", customer_id=self.cust_a)
-        self.assertIsNotNone(res_cancel["pending_action"])
-        self.assertEqual(res_cancel["pending_action"]["type"], "cancel_order")
-        # Order is still Confirmed until confirmed!
-        self.assertEqual(get_customer_orders(self.cust_a)[0]["status"], "Confirmed")
-        exec_c = execute_pending_confirmation(res_cancel["pending_action"])
-        self.assertTrue(exec_c["success"])
-        self.assertEqual(get_customer_orders(self.cust_a)[0]["status"], "Cancelled")
+                ord_res = save_order("Test", self.cust_a, "1", "Rd", "City", "State", "500001", "Designer Kurti", "M", 1, True)
+                res_cancel = run_assistant_turn([], f"Please cancel my order {ord_res['order_id']}", customer_id=self.cust_a)
+                self.assertIsNotNone(res_cancel["pending_action"])
+                self.assertEqual(res_cancel["pending_action"]["type"], "cancel_order")
+                # Order is still Confirmed until confirmed!
+                self.assertEqual(get_customer_orders(self.cust_a)[0]["status"], "Confirmed")
+                exec_c = execute_pending_confirmation(res_cancel["pending_action"])
+                self.assertTrue(exec_c["success"])
+                self.assertEqual(get_customer_orders(self.cust_a)[0]["status"], "Cancelled")
 
 
 if __name__ == "__main__":

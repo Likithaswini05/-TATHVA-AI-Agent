@@ -76,6 +76,7 @@ from tools.offers_tool import (
 )
 from tools.order_tool import cancel_customer_order, get_order_status, save_order
 from tools.product_detail_ui import render_product_detail_page
+from tools.product_schema import get_price_display
 from tools.gst_billing_tool import generate_order_invoice_pdf_bytes
 from tools.returns_tool import RETURN_REASONS, RETURN_TYPES, get_customer_returns, request_return_or_exchange
 from tools.reviews_tool import get_product_reviews_summary
@@ -1312,11 +1313,13 @@ def render_customer_storefront(
             st.markdown('<div class="section-title">Shop by Category</div>', unsafe_allow_html=True)
             products = safe_load_products()
             categories = ["All"] + sorted({p.get("category", "Fashion") for p in products if p.get("category")})
-            cat_cols = st.columns(len(categories))
-            for idx, cat in enumerate(categories):
-                with cat_cols[idx]:
-                    if st.button(f"✨ {cat}", key=_k(f"home_cat_{cat}"), use_container_width=True):
-                        go_to_page("👗 Products", category=cat)
+            for row_start in range(0, len(categories), 4):
+                row_cats = categories[row_start:row_start + 4]
+                cat_cols = st.columns(len(row_cats))
+                for idx, cat in enumerate(row_cats):
+                    with cat_cols[idx]:
+                        if st.button(f"✨ {cat}", key=_k(f"home_cat_{cat}"), use_container_width=True):
+                            go_to_page("👗 Products", category=cat)
 
             home_offers = get_active_public_offers(dealer_id=active_dealer_id, offers_store=active_offers_store)
             home_coupons = get_available_public_coupons(dealer_id=active_dealer_id, customer_id=customer_id, offers_store=active_offers_store)
@@ -1592,6 +1595,15 @@ def render_customer_storefront(
                                     f"<span class='category-pill'>★ {p_rev['average_rating']} ({p_rev['count']})</span>"
                                     if p_rev["count"] > 0 else ""
                                 )
+                                sell_p, orig_p, disc_p = get_price_display(product)
+                                if disc_p > 0 and orig_p > sell_p:
+                                    price_html = (
+                                        f"<div class='price-tag'>{money(sell_p)} "
+                                        f"<span style='font-size:14px; text-decoration:line-through; opacity:0.65;'>{money(orig_p)}</span> "
+                                        f"<span class='stock-pill low'>{disc_p:.0f}% OFF</span></div>"
+                                    )
+                                else:
+                                    price_html = f"<div class='price-tag'>{money(sell_p)}</div>"
                                 st.markdown(
                                     f"""
                                     <div>
@@ -1602,7 +1614,7 @@ def render_customer_storefront(
                                     {offer_pill_html}
                                     <h3 style="margin-top:8px;">👗 {name}</h3>
                                     <p>{colour_swatch(colour)}<strong>Colour:</strong> {colour}</p>
-                                    <div class="price-tag">{money(price)}</div>
+                                    {price_html}
                                     <p>{description}</p>
                                     """,
                                     unsafe_allow_html=True,

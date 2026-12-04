@@ -13,6 +13,7 @@ from tools.product_schema import (
     NOT_SPECIFIED,
     effective_price,
     format_measurement_value,
+    get_price_display,
     get_product_completeness,
     inches_to_cm,
     normalize_product,
@@ -166,11 +167,11 @@ def render_product_detail_page(
         st.markdown(f"## 👗 {product.get('name')}")
         st.caption(f"Brand / Designer: **{_display_val(basic.get('brand_designer'))}**")
 
-        eff_p, disc = effective_price(product)
-        if disc > 0:
+        eff_p, orig_p, disc = get_price_display(product)
+        if disc > 0 and orig_p > eff_p:
             st.markdown(
                 f"<div class='price-tag'>{money_fn(eff_p)} "
-                f"<span style='font-size:16px; text-decoration:line-through; opacity:0.65;'>{money_fn(product.get('price', 0))}</span> "
+                f"<span style='font-size:16px; text-decoration:line-through; opacity:0.65;'>{money_fn(orig_p)}</span> "
                 f"<span class='stock-pill low'>{disc:.0f}% OFF</span></div>",
                 unsafe_allow_html=True,
             )
@@ -247,6 +248,7 @@ def render_product_detail_page(
         st.write(f"**Product ID:** `{pid}` · **SKU:** `{_display_val(basic.get('sku'))}` · **Status:** `{_display_val(basic.get('status'))}`")
         st.write(f"**Category:** {_display_val(product.get('category'))} · **Subcategory:** {_display_val(basic.get('subcategory'))}")
         st.write(f"**Pattern:** {_display_val(basic.get('pattern'))} · **Occasion:** {_display_val(basic.get('occasion'))} · **Season:** {_display_val(basic.get('season'))}")
+        st.write(f"**Tags:** {_display_val(product.get('tags') or basic.get('tags'))}")
         st.write(f"**Description:** {_display_val(product.get('description'))}")
 
     with st.expander("2. Fabric & Material", expanded=True):
@@ -293,11 +295,33 @@ def render_product_detail_page(
         elif "kurti" in cat_l:
             m_fields = [
                 ("Kurti Length", meas.get("kurti_length")),
-                ("Chest", meas.get("chest")),
+                ("Chest", meas.get("chest") or meas.get("chest_bust")),
                 ("Waist", meas.get("waist")),
                 ("Shoulder", meas.get("shoulder")),
-                ("Sleeve", meas.get("sleeve")),
+                ("Sleeve Length", meas.get("sleeve") or meas.get("sleeve_length")),
                 ("Bottom Included / Length", meas.get("bottom_length") or meas.get("bottom_included")),
+            ]
+        elif "suit" in cat_l:
+            m_fields = [
+                ("Kurta / Top Length", meas.get("kurti_length") or meas.get("total_length")),
+                ("Chest / Bust", meas.get("chest_bust") or meas.get("chest")),
+                ("Waist", meas.get("waist")),
+                ("Hip", meas.get("hip")),
+                ("Sleeve Length", meas.get("sleeve_length") or meas.get("sleeve")),
+                ("Bottom Length", meas.get("bottom_length")),
+                ("Dupatta Length", meas.get("dupatta_length")),
+                ("Dupatta Width", meas.get("dupatta_width")),
+            ]
+        elif "anarkali" in cat_l or "gown" in cat_l or "dress" in cat_l:
+            m_fields = [
+                ("Total Garment Length", meas.get("total_length")),
+                ("Chest / Bust", meas.get("chest_bust") or meas.get("chest")),
+                ("Waist", meas.get("waist")),
+                ("Hip", meas.get("hip")),
+                ("Shoulder", meas.get("shoulder")),
+                ("Sleeve Length", meas.get("sleeve_length") or meas.get("sleeve")),
+                ("Flare Measurement", meas.get("flare")),
+                ("Dupatta Length", meas.get("dupatta_length")),
             ]
         elif "lehenga" in cat_l:
             m_fields = [

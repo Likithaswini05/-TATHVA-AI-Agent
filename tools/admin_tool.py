@@ -253,6 +253,19 @@ def _next_product_id(products):
     return f"T{nxt:03d}"
 
 
+def _find_duplicate_sku(products, sku_val, exclude_product_id=None):
+    target_sku = str(sku_val or "").strip().lower()
+    if not target_sku:
+        return None
+    for p in products or []:
+        if exclude_product_id and p.get("id") == exclude_product_id:
+            continue
+        existing_sku = str((p.get("basic") or {}).get("sku") or "").strip().lower()
+        if existing_sku and existing_sku == target_sku:
+            return p.get("id")
+    return None
+
+
 def admin_add_product(auth_session, product_data):
     denied = _require_admin(auth_session, required_perm="catalogue")
     if denied:
@@ -285,7 +298,26 @@ def admin_add_product(auth_session, product_data):
     if any(p.get("id", "").lower() == pid.lower() for p in products):
         return {"success": False, "error": f"Product ID '{pid}' already exists."}
 
-    new_prod = normalize_product({**product_data, "id": pid, "name": name, "category": category, "color": color, "sizes": sizes, "price": price, "stock": stock})
+    basic_in = dict(product_data.get("basic") or {})
+    sku_candidate = (product_data.get("sku") or basic_in.get("sku") or pid).strip()
+    dup_pid = _find_duplicate_sku(products, sku_candidate)
+    if dup_pid:
+        return {"success": False, "error": f"SKU '{sku_candidate}' already exists on product '{dup_pid}'."}
+    basic_in["sku"] = sku_candidate
+
+    new_prod = normalize_product(
+        {
+            **product_data,
+            "id": pid,
+            "name": name,
+            "category": category,
+            "color": color,
+            "sizes": sizes,
+            "price": price,
+            "stock": stock,
+            "basic": basic_in,
+        }
+    )
     products.append(new_prod)
     save_products(products)
     return {"success": True, "message": f"Added product '{name}' ({pid}).", "product": new_prod}
@@ -311,6 +343,11 @@ def admin_update_product(auth_session, product_id, updated_fields):
     normalized = normalize_product(existing)
     if not normalized.get("name") or float(normalized.get("price", 0) or 0) <= 0:
         return {"success": False, "error": "Product name and positive price are required."}
+
+    sku_val = (normalized.get("basic") or {}).get("sku", "")
+    dup_pid = _find_duplicate_sku(products, sku_val, exclude_product_id=product_id)
+    if dup_pid:
+        return {"success": False, "error": f"SKU '{sku_val}' already exists on product '{dup_pid}'."}
 
     products[idx] = normalized
     save_products(products)
@@ -730,6 +767,38 @@ def admin_update_staff(auth_session, username, role=None, active=None):
     return {"success": True, "message": f"Updated staff '{uname}'."}
 
 
+def _apply_password_hash_update(records, rec, uname, new_password):
+    salt_hex, hash_hex = _hash_password(new_password)
+    rec["salt"] = salt_hex
+    rec["password_hash"] = hash_hex
+    rec["password_updated_at"] = datetime.now().isoformat()
+    _save_admin_records(records)
+    revoke_subject_sessions("admin", uname)
+
+
+def reset_admin_password(username, new_password):
+    """Reset the password for an existing administrator account in memory/admin_auth.json."""
+    uname = (username or "").strip()
+    if not uname:
+        return {"success": False, "error": "Administrator username is required."}
+    if not isinstance(new_password, str) or len(new_password) < 8:
+        return {"success": False, "error": "New password must be at least 8 characters."}
+
+    records = _load_admin_records()
+    admins = records.get("admins")
+    if not isinstance(admins, dict) or uname not in admins or not isinstance(admins.get(uname), dict):
+        return {"success": False, "error": f"Existing administrator account '{uname}' not found."}
+
+    rec = admins[uname]
+    _apply_password_hash_update(records, rec, uname, new_password)
+    log_audit_event(uname, rec.get("role", "admin"), "admin_password_reset", uname, details="local_admin_reset")
+    return {
+        "success": True,
+        "username": uname,
+        "message": f"Password updated for administrator '{uname}'. Existing admin sessions revoked.",
+    }
+
+
 def change_own_password(auth_session, current_password, new_password):
     """Allow an authenticated admin or staff user to change their own password (revokes active sessions)."""
     if not verify_admin_session(auth_session):
@@ -754,13 +823,7 @@ def change_own_password(auth_session, current_password, new_password):
         log_audit_event(uname, auth_session.get("role", "staff"), "password_change_failed", uname, status="denied")
         return {"success": False, "error": "Current password is incorrect."}
 
-    salt_hex, hash_hex = _hash_password(new_pwd)
-    rec["salt"] = salt_hex
-    rec["password_hash"] = hash_hex
-    rec["password_updated_at"] = datetime.now().isoformat()
-    _save_admin_records(records)
-
-    revoke_subject_sessions("admin", uname)
+    _apply_password_hash_update(records, rec, uname, new_pwd)
     log_audit_event(uname, auth_session.get("role", "staff"), "password_changed", uname)
     return {"success": True, "message": "Password changed successfully. Please sign in again with your new password."}
 
@@ -779,13 +842,7 @@ def admin_reset_staff_password(auth_session, username, new_password):
     if not isinstance(rec, dict):
         return {"success": False, "error": "Managed staff user not found."}
 
-    salt_hex, hash_hex = _hash_password(new_password)
-    rec["salt"] = salt_hex
-    rec["password_hash"] = hash_hex
-    rec["password_updated_at"] = datetime.now().isoformat()
-    _save_admin_records(records)
-
-    revoke_subject_sessions("admin", uname)
+    _apply_password_hash_update(records, rec, uname, new_password)
     log_audit_event(auth_session.get("username"), auth_session.get("role", "admin"), "reset_staff_password", uname)
     return {"success": True, "message": f"Reset password and revoked active sessions for '{uname}'."}
 

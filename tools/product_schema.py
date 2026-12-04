@@ -3,6 +3,22 @@ import re
 
 NOT_SPECIFIED = "Not specified by seller"
 
+CANONICAL_CATEGORIES = [
+    "Sarees",
+    "Anarkali Dresses",
+    "Kurtis",
+    "Suit Sets",
+    "Gowns",
+]
+
+CATEGORY_SUBCATEGORIES = {
+    "Sarees": ["Designer Silk Sarees", "Bridal Sarees", "Handloom Sarees", "Festive Sarees"],
+    "Anarkali Dresses": ["Floral Anarkali", "Partywear Anarkali", "Festive Anarkali", "Bridal Anarkali"],
+    "Kurtis": ["Embroidered Kurtis", "Printed Cotton Kurtis", "Straight Kurtis", "Festive Kurtis"],
+    "Suit Sets": ["Embroidered Suit Sets", "Traditional Suit Sets", "Chanderi Suit Sets", "Palazzo Suit Sets"],
+    "Gowns": ["Partywear Gowns", "Embroidered Gowns", "Evening Gowns", "Reception Gowns"],
+}
+
 STANDARD_IMAGE_VIEWS = [
     "Front view",
     "Back view",
@@ -72,14 +88,25 @@ def format_measurement_value(value, unit="inches"):
     return text
 
 
+def get_price_display(product):
+    """Return (selling_price, original_price, discount_percent) backward-compatibly."""
+    selling = float((product or {}).get("price", 0) or 0)
+    basic = (product or {}).get("basic") or {}
+    orig = float((product or {}).get("original_price") or basic.get("original_price") or 0)
+    discount = float(basic.get("discount_percent", (product or {}).get("discount_percent", 0)) or 0)
+
+    if orig > selling > 0:
+        calc_disc = round(((orig - selling) / orig) * 100.0, 1)
+        return selling, orig, (discount if 0 < discount < 100 else calc_disc)
+    if 0 < discount < 100 and selling > 0:
+        discounted = round(selling * (1.0 - discount / 100.0), 2)
+        return discounted, selling, discount
+    return selling, 0.0, 0.0
+
+
 def effective_price(product):
-    price = float(product.get("price", 0) or 0)
-    discount = float(
-        (product.get("basic") or {}).get("discount_percent", product.get("discount_percent", 0)) or 0
-    )
-    if 0 < discount < 100:
-        return round(price * (1.0 - discount / 100.0), 2), discount
-    return price, 0.0
+    selling, _, disc = get_price_display(product)
+    return selling, disc
 
 
 def normalize_product(raw_product):
@@ -94,6 +121,7 @@ def normalize_product(raw_product):
     p.setdefault("name", "")
     p.setdefault("category", "Fashion")
     p.setdefault("price", 0)
+    p.setdefault("original_price", 0)
     p.setdefault("sizes", [])
     colour = p.get("color") or p.get("colour") or ""
     p["color"] = colour
@@ -113,6 +141,15 @@ def normalize_product(raw_product):
     basic.setdefault("season", "")
     basic.setdefault("discount_percent", 0)
     basic.setdefault("sku", p.get("id", ""))
+    tags_raw = p.get("tags") if isinstance(p.get("tags"), list) else basic.get("tags")
+    if not isinstance(tags_raw, list):
+        tags_raw = [t.strip() for t in str(tags_raw or "").split(",") if t.strip()]
+    p["tags"] = list(tags_raw)
+    basic["tags"] = list(tags_raw)
+    if p.get("original_price"):
+        basic["original_price"] = p.get("original_price")
+    elif basic.get("original_price"):
+        p["original_price"] = basic.get("original_price")
     basic.setdefault("status", "Active" if int(p.get("stock", 0) or 0) > 0 else "Out of Stock")
 
     fabric = p.setdefault("fabric", {})
@@ -266,7 +303,9 @@ def get_product_completeness(product):
     if "saree" in cat_l:
         meas_complete = bool(meas.get("saree_length") and meas.get("saree_width"))
     elif "kurti" in cat_l:
-        meas_complete = bool(meas.get("kurti_length") and (meas.get("chest") or meas.get("size_chart")))
+        meas_complete = bool(meas.get("kurti_length") and (meas.get("chest") or meas.get("chest_bust") or meas.get("size_chart")))
+    elif "suit" in cat_l:
+        meas_complete = bool((meas.get("kurti_length") or meas.get("total_length")) and (meas.get("bottom_length") or meas.get("dupatta_length") or meas.get("size_chart")))
     elif "lehenga" in cat_l:
         meas_complete = bool(meas.get("lehenga_length") and meas.get("waist_range"))
     else:
